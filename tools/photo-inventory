@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""Catalogue a listing's photos with Haiku: one `claude -p` call per photo, in parallel.
+
+  photo-inventory <id> [--jobs 4] [--model haiku] [--only 01,05]
+
+Reads data/photos/<id>/NN.jpg, writes data/inventory/<id>.json (the format inventory.md
+describes). The photo number comes from the file name, never from the model, so entries can't
+get attached to the wrong photo. Each call sees exactly one image and must return JSON matching
+SCHEMA (enforced by --json-schema). Then run: listings inventory <id>
+"""
+import argparse
+import concurrent.futures as cf
+import hashlib
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+RULES = ROOT / "inventory.md"
+
+SCHEMA = {
+    "type": "object", "additionalProperties": False, "required": ["caption", "room", "shows", "overlay", "items"],
+    "properties": {
+        "caption": {"type": "string"},
+        "room": {"type": "string", "enum": [
+            "kitchen", "living", "dining", "bedroom", "study", "bathroom", "toilet", "hall", "laundry",
+            "storage", "balcony", "exterior", "view", "floorplan", "screenshot", "other"]},
+        "shows": {"type": "string", "enum": ["whole", "part", "detail"]},
+        "overlay": {"type": "boolean"},
+        "items": {"type": "array", "items": {
+            "type": "object", "additionalProperties": False, "required": ["item", "detail", "confidence"],
+            "properties": {"item": {"type": "string"}, "detail": {"type": "string"},
+                           "confidence": {"type": "string", "enum": ["high", "medium", "low"]}}}},
+        "features": {"type": "object", "properties": {
+            "condition": {"type": "string", "enum": ["new", "good", "worn"]},
+            "light": {"type": "string", "enum": ["bright", "ok", "dark"]},
+            "floor": {"type": "string", "enum": ["parquet", "laminate", "vinyl", "tile", "carpet", "stone"]},
+            "ceiling": {"type": "string", "enum": ["sloped", "high", "normal"]}}},
+        "notes": {"type": "string"},
+    },
+}
+
+PROMPT = ("Catalogue this one photo of a rental listing: {path} . Open it with the Read tool, then "
+          "return the entry for this photo following the rules and vocabulary in your instructions "
+          "(ignore the parts about writing a file or about other photos).")
+
+
+def one(path, model, tries=2):
+    cmd = ["claude", "-p", PROMPT.format(path=path), "--model", model,
+           "--tools", "Read", "--allowedTools", "Read",
+           "--append-system-prompt-file", str(RULES),
+           "--json-schema", json.dumps(SCHEMA), "--output-format", "json",
+           "--no-session-persistence", "--disable-slash-commands"]
+    err = None
+    for _ in range(tries):
+        r = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=300)
+        try:
+            out = json.loads(r.stdout)
+            entry = out.get("structured_output")
+            if entry and not out.get("is_error"):
+                return entry, out.get("total_cost_usd") or 0
+            err = out.get("result") or r.stderr[-300:]
+        except json.JSONDecodeError:
+            err = (r.stderr or r.stdout)[-300:]
+    raise RuntimeError(f"{path.name}: {err}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("id")
+    ap.add_argument("--jobs", type=int, default=4)
+    ap.add_argument("--model", default="haiku")
+    ap.add_argument("--only", help="comma-separated photo numbers to (re)do, merged into the existing file")
+    a = ap.parse_args()
+
+    photos = sorted((ROOT / "data" / "photos" / a.id).glob("[0-9][0-9].jpg"))
+    if not photos:
+        sys.exit(f"no photos in data/photos/{a.id}/ (run `listings ingest` first)")
+    out_path = ROOT / "data" / "inventory" / f"{a.id}.json"
+    entries = {}
+    if a.only and out_path.exists():
+        entries = {p["photo"]: p for p in json.loads(out_path.read_text())["photos"]}
+        photos = [p for p in photos if p.stem in a.only.split(",")]
+
+    cost, failed = 0.0, []
+    with cf.ThreadPoolExecutor(a.jobs) as ex:
+        futs = {ex.submit(one, p, a.model): p for p in photos}
+        for f in cf.as_completed(futs):
+            p = futs[f]
+            try:
+                entry, c = f.result()
+                cost += c
+                # number from the file name; the hash says which picture it was, should Qasa's photos change
+                entries[p.stem] = {"photo": p.stem, "sha": hashlib.sha1(p.read_bytes()).hexdigest()[:16], **entry}
+                print(f"  {p.stem} {entry['room']:<9} {entry['caption'][:90]}", file=sys.stderr)
+            except Exception as e:
+                failed.append(p.stem)
+                print(f"  {p.stem} FAILED: {e}", file=sys.stderr)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps({"listing": a.id, "model": a.model,
+                                    "photos": [entries[k] for k in sorted(entries)]},
+                                   ensure_ascii=False, indent=2) + "\n")
+    print(f"{len(entries)} photos → {out_path.relative_to(ROOT)}  (cost ${cost:.3f})"
+          + (f"  FAILED: {','.join(failed)} (rerun with --only {','.join(failed)})" if failed else ""))
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,291 @@
+#!/usr/bin/env python3
+"""Find new homes on Qasa: sort result cards before opening any listing.
+
+  search url [region] [page]   the search address with your filters, for a whole region (search.regions)
+  search add [data/search/<f>.json…]   read saved result pages, estimate commutes, rank (no file: only check the missing commutes)
+  search list [--all] [--new]        best homes not opened yet (--all: ruled-out ones too)
+  search top [min score]             every home not opened yet that scores at least this (default 5)
+  search skip <id> [reason]          never show this one again
+
+Cards live in candidates.json. The early score uses only what a card shows plus a quick SL lookup on the
+street name, so it's rough: `listings ingest` does the real evaluation.
+"""
+import concurrent.futures as cf
+import datetime as dt
+import difflib
+import importlib.machinery
+import json
+import re
+import statistics
+import sys
+import urllib.parse
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+ROOT = Path(__file__).resolve().parent.parent
+DB = ROOT / "candidates.json"
+load_tool = lambda n: importlib.machinery.SourceFileLoader(f"tool_{n}", str(ROOT / "tools" / n)).load_module()
+C, L = load_tool("commute"), load_tool("listings")
+
+# Whole counties: any place counts if the trip fits. {name for `search url`: name on Qasa}, the first one is the default
+REGIONS = L.CONFIG["search"]["regions"]
+# places to try when SL doesn't find a street under the name on the card
+AREAS = ["Stockholm", "Solna", "Sundbyberg", "Danderyd", "Sollentuna", "Upplands Väsby", "Järfälla", "Täby", "Huddinge", "Botkyrka",
+         "Salem", "Södertälje", "Sigtuna", "Upplands-Bro", "Haninge", "Nacka", "Lidingö", "Tyresö", "Knivsta", "Uppsala", "Håbo"]
+# search cut-offs only: the score uses the target rent and size in "home"
+MIN_M2, MAX_RENT, MIN_ROOMS = (L.CONFIG["search"][k] for k in ("min_m2", "max_rent", "min_rooms"))
+
+
+def search_url(region=None, page=1):
+    region = region or next(iter(REGIONS))
+    if region not in REGIONS:
+        sys.exit(f"no region called {region} in config.json (search.regions): {', '.join(REGIONS)}")
+    areas = urllib.parse.quote(f"{REGIONS[region]}~~se".replace(" ", "_"), safe="~")   # Qasa writes an area as Name~City~se
+    url = (f"https://qasa.com/se/en/find-home?searchAreas={areas}&maxMonthlyCost={MAX_RENT}&minRoomCount={MIN_ROOMS}&minSquareMeters={MIN_M2}"
+           f"&sharedHome=privateHome{'&furnished=furnished' if L.MUSTS['furnished'] else ''}&minRentalLength={round(L.MIN_LEASE_MONTHS * 2629746)}")  # in seconds
+    return url + (f"&page={page}" if page > 1 else "")
+
+
+# what the quick commutes were measured for: with another workplace or other times they are checked again
+TRIP_FOR = [*C.OFFICE, *C.WORK["leave_home"]]
+
+
+def load():
+    db = json.loads(DB.read_text()) if DB.exists() else {}
+    for c in db.values():
+        if "commute" in c and c["commute"].get("for") != TRIP_FOR:
+            del c["commute"]
+    return db
+
+
+def save(db):
+    tmp = DB.with_suffix(".tmp")
+    tmp.write_text(json.dumps(db, ensure_ascii=False, indent=1) + "\n")
+    tmp.replace(DB)
+
+
+def date(s):
+    try:
+        return dt.date.fromisoformat(s or "")
+    except ValueError:
+        return None
+
+
+LONG_WALK = C.MAX_WALK  # total minutes; above it a "direct" trip really needs a bus first
+
+
+# Qasa writes the postal town, SL the municipality
+TOWNS = {
+    "Botkyrka": "Tumba Tullinge Norsborg Grödinge Hallunda", "Salem": "Rönninge", "Södertälje": "Järna Enhörna Hölö Mölnbo",
+    "Huddinge": "Vårby Skogås Trångsund Segeltorp Flemingsberg Stuvsta", "Sigtuna": "Märsta Rosersberg Arlandastad",
+    "Upplands-Bro": "Bro Kungsängen", "Haninge": "Brandbergen Handen Vendelsö Västerhaninge Jordbro Tungelsta Dalarö",
+    "Danderyd": "Djursholm Stocksund Enebyberg", "Nacka": "Saltsjö-Boo Saltsjöbaden Älta Fisksätra", "Österåker": "Åkersberga Ljusterö",
+    "Håbo": "Bålsta", "Vaxholm": "Resarö", "Värmdö": "Gustavsberg Ingarö", "Norrtälje": "Rimbo Hallstavik",
+    "Stockholm": "Enskede Johanneshov Farsta Bandhagen Hägersten Älvsjö Spånga Hässelby Vällingby Bromma Kista Skarpnäck Årsta Sköndal "
+                 "Skärholmen Vasastaden Södermalm Kungsholmen Östermalm Stureby Hammarby",
+}
+TOWN = {p.lower(): town for town, ps in TOWNS.items() for p in ps.split()}
+
+
+def find_street(title):
+    """The street on SL's map: in its own town if we find it there, otherwise the best match nearest the office, so that a
+    mistake opens one home too many instead of ruling out a good one. Qasa has typos, so near matches count."""
+    street, _, area = title.partition(", ")
+    street, area = street.strip(), area.strip()
+    town = TOWN.get(area.split(" ")[0].lower(), area)
+    squash = lambda t: re.sub(r"[^a-zåäöé]", "", t.lower())
+    best = ((0, 0, 0), None)
+    for i, a in enumerate(dict.fromkeys([town, area, *AREAS])):
+        if best[0][0] > 0.97 and (best[0][1] or i >= 2):      # exact, and in the right town or that's all there is
+            break
+        if i >= 2 and best[0][0] > 0.75 and town in AREAS:
+            break
+        for l in C.get("stop-finder", name_sf=f"{street}, {a}", any_obj_filter_sf=0, type_sf="any").get("locations", []):
+            if l.get("type") not in ("street", "singlehouse", "address") or "coord" not in l:
+                continue
+            where, _, name = l["name"].rpartition(", ")
+            ratio = round(difflib.SequenceMatcher(None, squash(street), squash(name)).ratio(), 2)
+            own = squash(town) in (squash(where), squash((l.get("parent") or {}).get("name") or ""))
+            near = -(abs(l["coord"][0] - C.OFFICE[0]) * 2 + abs(l["coord"][1] - C.OFFICE[1]))
+            if (ratio, own, near) > best[0]:
+                best = ((ratio, own, near), l)
+    if best[0][0] >= 0.75 and (best[0][1] or town not in AREAS):
+        return best[1]
+    # not found in its own town: the town itself says more about the trip than a street with the same name elsewhere
+    places = [l for l in C.get("stop-finder", name_sf=area, any_obj_filter_sf=0, type_sf="any").get("locations", []) if "coord" in l]
+    own = [l for l in places if squash(town) in squash(l["name"])]
+    return (own or places or [None])[0]
+
+
+def quick_commute(title):
+    """A few SL calls: find the street, then the next 3 trips from the middle of your morning window. Rough, but enough to rank."""
+    try:
+        l = find_street(title)
+        if not l:
+            return {"error": "street not found"}
+        d = C.default_date()
+        a, b = (dt.datetime.combine(d, dt.time.fromisoformat(t)) for t in C.WORK["leave_home"])
+        mid = a + (b - a) / 2
+        js = C.get("trips", type_origin="coord", name_origin=C.coord_param(*l["coord"]), type_destination="coord",
+                   name_destination=C.coord_param(*C.OFFICE), itd_date=d.strftime("%Y%m%d"), itd_time=mid.strftime("%H%M"),
+                   itd_trip_date_time_dep_arr="dep", calc_number_of_trips=3).get("journeys", [])
+        ts = [C.summarize_journey(j) for j in js]
+        if not ts:
+            return {"error": "no trips"}
+        t = min(ts, key=trip_cost)
+        return {"minutes": t["minutes"], "changes": t["changes"], "walk": t["walk_min"], "route": t["route"],
+                "street": l["name"]}
+    except Exception as e:
+        return {"error": str(e)[:120]}
+
+
+def trip_cost(t):
+    """Points a trip costs: the changes (a long walk counts as one), and the time above commute.good_minutes."""
+    walk = t.get("walk_min", t.get("walk", 0))
+    return L.CHANGE_COST * (t["changes"] + (walk > LONG_WALK)) + L.time_cost(t["minutes"], t["changes"])
+
+
+def rule_out(c):
+    """Reasons a card already fails the hard limits (same numbers as tools/listings)."""
+    out = []
+    start, end = date(c["start"]), date(c["end"])
+    if start and L.MOVE_IN_TO and start > L.MOVE_IN_TO:
+        out.append(f"starts {start}")
+    if end:
+        months = (end - max(start or L.MOVE_IN_FROM, L.MOVE_IN_FROM)).days / 30.4
+        if months < L.MIN_LEASE_MONTHS - 0.2:
+            out.append(f"only ~{max(0, months):.0f} months for you")
+    q = c.get("commute") or {}
+    if L.MUSTS["commute"] and q.get("minutes", 0) > L.commute_limit(q) + 5:   # +5: the street's midpoint can be a bit off
+        out.append(f"commute ~{q['minutes']} min")
+    return out
+
+
+def early_score(c):
+    s = 5.0
+    start, end = date(c["start"]), date(c["end"])
+    s -= max(0, (c["monthly"] or 0) - L.TARGET_MONTHLY) / 1000
+    if end:
+        months = (end - max(start or L.MOVE_IN_FROM, L.MOVE_IN_FROM)).days / 30.4
+        s -= 3 if months < L.GOOD_LEASE_MONTHS - 0.2 else 0.5
+    if L.HAS_MOVE_IN and (not start or start < L.MOVE_IN_FROM):
+        s -= 0.5
+    if L.WORK_ROOM and (c["rooms"] or 0) >= 3:
+        s += 2   # very likely a second room to work in
+    s -= max(0, L.GOOD_M2 - (c["m2"] or L.GOOD_M2)) / 10
+    q = c.get("commute") or {}
+    if "minutes" in q:
+        s -= trip_cost(q)
+    return round(s, 1)
+
+
+def known():
+    return {x["qasa_id"]: x for x in L.load()}
+
+
+def is_back(c, t):
+    """A home we marked as gone counts as back only if a search has seen it after that day."""
+    if not t or L.lane_of(t) != "gone":
+        return False
+    gone = max([h["date"] for h in t["tracking"]["history"] if h["event"] == "gone"]
+               + [h["at"][:10] for h in t["lane"]["history"] if h["to"] == "gone"], default="")
+    return c["last_seen"] > gone
+
+
+def cmd_add(files):
+    db, today, tracked = load(), dt.date.today().isoformat(), known()
+    new, back = [], []
+    for f in files:
+        doc = json.loads(Path(f).read_text())
+        if not doc.get("cards"):
+            sys.exit(f"{f}: no homes found on that page (checkpoint, or the page changed?)")
+        bad = [c["id"] for c in doc["cards"] if not (c["title"] and c["monthly"] and c["rooms"])]
+        if bad:
+            print(f"{f}: incomplete cards, skipped, check qasa-search.js: {bad}", file=sys.stderr)
+        for c in doc["cards"]:
+            if c["id"] in bad:
+                continue
+            old = db.get(c["id"])
+            if not old:
+                new.append(c["id"])
+            elif old["monthly"] != c["monthly"]:
+                c["rent_changed_from"] = old["monthly"]
+            db[c["id"]] = {**(old or {"first_seen": today}), **c, "last_seen": today}
+            t = tracked.get(c["id"])
+            if is_back(db[c["id"]], t):
+                back.append(c["id"])
+        print(f"page {doc['page']}/{doc['pages']}: {len(doc['cards'])} homes ({doc['total']} in total)")
+    # quick commute, once per street, only for homes that aren't ruled out by their dates
+    todo = {c["title"] for c in db.values() if ("commute" not in c or "error" in c["commute"]) and not rule_out(c) and c["id"] not in tracked
+            and early_score({**c, "commute": None}) >= 4}      # below 4 even next door to work: not worth asking SL
+    with cf.ThreadPoolExecutor(4) as ex:
+        res = dict(zip(sorted(todo), ex.map(quick_commute, sorted(todo))))
+    for c in db.values():
+        if c["title"] in res:
+            c["commute"] = {**res[c["title"]], "for": TRIP_FOR}
+    save(db)
+    print(f"{len(new)} new, {len(res)} streets checked with SL")
+    for i in back:
+        print(f"BACK ON THE MARKET: {i} {db[i]['title']} (it scored {tracked[i]['eval']['score']})")
+    cmd_list([])
+
+
+def cmd_list(args):
+    db, tracked, today = load(), known(), dt.date.today().isoformat()
+    rows, ruled = [], 0
+    usual = statistics.median([c["monthly"] for c in db.values()]) if db else 0
+    for c in db.values():
+        if c.get("skipped") or (c["id"] in tracked and not is_back(c, tracked[c["id"]])):
+            continue
+        out = rule_out(c)
+        ruled += bool(out)
+        if (out and "--all" not in args) or ("--new" in args and c["first_seen"] != today):
+            continue
+        rows.append((bool(out), -early_score(c), c, out))
+    for bad, _, c, out in sorted(rows, key=lambda r: (r[0], r[1])):
+        q = c.get("commute") or {}
+        com = f"~{q['minutes']}min {q['changes']}ch walk{q['walk']}" if "minutes" in q else f"? {q.get('error', 'not checked')[:30]}"
+        notes = out + ([f"small, {c['m2']:g} m²"] if c["m2"] and c["m2"] < L.GOOD_M2 else [])
+        if c["monthly"] < 0.6 * usual:
+            notes.append(f"VERY CHEAP (usual ~{usual:,.0f}): possible scam")
+        if c.get("rent_changed_from"):
+            notes.append(f"rent was {c['rent_changed_from']:g}")
+        if c["id"] in tracked:
+            notes.append("BACK ON THE MARKET")
+        print(f"{'✗' if bad else ' '}{early_score(c):>5} {c['id']:>8} {c['title'][:34]:<34} {(c['type'] or '?')[:9]:<9} {c['rooms']:g}r "
+              f"{c['m2'] or 0:g}m² {c['monthly']:g} | {c['start']} → {c['end']} | {com} | {'; '.join(notes)}")
+    print(f"{len(rows)} shown, {ruled} ruled out by dates, lease or commute")
+
+
+def cmd_top(args):
+    """Best first; on equal points the bigger home first. Leaves out likely scams."""
+    db, tracked = load(), known()
+    usual = statistics.median([c["monthly"] for c in db.values()]) if db else 0
+    cs = [c for c in db.values() if not c.get("skipped") and not rule_out(c) and c["monthly"] >= 0.6 * usual
+          and (c["id"] not in tracked or is_back(c, tracked[c["id"]]))]
+    for c in sorted(cs, key=lambda c: (-early_score(c), -(c["m2"] or 0))):
+        if early_score(c) < (float(args[0]) if args else 5):
+            break
+        print(c["id"], early_score(c), c["title"], f"{c['rooms']:g}r {c['m2'] or 0:g}m²", f"{c['monthly']:g}", sep="\t")
+
+
+def cmd_skip(args):
+    db = load()
+    db[args[0]]["skipped"] = " ".join(args[1:]) or "skipped"
+    save(db)
+
+
+def main():
+    a = sys.argv[1:]
+    if not a or a[0] in ("-h", "--help"):
+        print(__doc__)
+    elif a[0] == "url":
+        print(search_url(a[1] if len(a) > 1 else None, int(a[2]) if len(a) > 2 else 1))
+    elif a[0] in ("add", "list", "skip", "top"):
+        {"add": cmd_add, "list": cmd_list, "skip": cmd_skip, "top": cmd_top}[a[0]](a[1:])
+    else:
+        sys.exit(f"unknown command {a[0]}")
+
+
+if __name__ == "__main__":
+    main()

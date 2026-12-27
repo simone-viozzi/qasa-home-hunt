@@ -1,0 +1,15 @@
+.direnv/
+__pycache__/
+*.tmp
+.claude/settings.local.json
+result
+
+# Yours alone: homes, conversations with landlords, facts about you. Never commit these to a public repository.
+/config.json
+/about-us.md
+/criteria.md
+/TODO.md
+/listings.json
+/candidates.json
+/data/*
+!/data/.gitkeep

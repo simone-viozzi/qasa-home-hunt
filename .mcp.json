@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "chrome-devtools": {
+      "command": "direnv",
+      "args": [
+        "exec",
+        ".",
+        "npx",
+        "-y",
+        "chrome-devtools-mcp@1.17.0",
+        "--autoConnect",
+        "--no-usage-statistics"
+      ]
+    }
+  }
+}

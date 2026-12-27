@@ -1,0 +1,1284 @@
+#!/usr/bin/env python3
+"""Manage listings.json — the house-hunt tracker.
+
+  listings ingest data/raw/<id>.json [--source <where it came from>] [--saved <date>] [--no-commute] [--no-sheet]
+      raw page extract -> facts (+ commute, + photo contact sheet, + eval); keeps review/tracking
+  listings review <id> '<json>'        merge a JSON object into .review, then re-eval
+  listings move <id> <lane> [why]      put a home in a lane (--us when the user decided it, with their words)
+  listings lanes [<lane>...]           what's in each lane, best first
+  listings track <id> <event> [note]   record contact with the landlord; moves the home to the right lane
+                                       (contacted, replied, viewing, offered, signed, declined, gone;
+                                        --date --conversation --next --due)
+  listings messages <file>             save whole conversations read by qasa-conversations.js
+  listings draft <id> [<file>]         put a message to the landlord on the page for review, or print the one that's there
+                                       (- reads stdin; --note "<what to know>"; --force replaces one they edited or approved)
+                                       (--whatsapp <phone>: a WhatsApp message, which they send themselves)
+  listings whatsapp <id> <us|landlord> <text>   keep a WhatsApp message they told us about
+  listings call <id> <when> <brief.json>   book a call or viewing, with what to ask (see `listings call -h`)
+  listings calls                       every call and viewing, with the answers they wrote down
+  listings drafts                      every draft, and whether they approved it
+  listings waiting                     open conversations and what is due
+  listings eval [<id>...]              recompute eval (hard limits + plus/minus) after editing criteria
+  listings commute [<id>...]           re-check the SL commute
+  listings brief <id>                  what you need for the review: costs, dates, rules, amenities, description
+  listings report [<id>...]            the report block(s) for the user
+  listings show [<id>]                 compact table, or one full entry
+  listings todo                        what the user needs to check / ask, per listing
+  listings note <id> <text>            the user's own notes on a home (replaces them; --name <name> renames it)
+  listings room <id> <hash> <room>     say which room a photo shows (the page's "Move to…"; kept through new reviews)
+  listings inventory <id> [file]       merge data/inventory/<id>.json (per-photo, see inventory.md) into the review
+
+The limits come from config.json; criteria.md describes them in words. Keep the two in sync.
+"""
+import contextlib
+import datetime as dt
+import fcntl
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.request
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import settings  # noqa: E402
+
+ROOT = Path(__file__).resolve().parent.parent
+DB = ROOT / "listings.json"
+SHEETS = ROOT / "data" / "sheets"
+PHOTOS = ROOT / "data" / "photos"
+
+# What you're looking for. Change it in config.json, not here (and describe it in criteria.md)
+CONFIG = settings.load()
+PEOPLE, MUSTS = CONFIG["people"], CONFIG["musts"]
+TARGET_MONTHLY = CONFIG["home"]["target_rent"]  # above it: -1 per extra 1000 SEK, never a reject
+WORK_ROOM = CONFIG["home"]["want_work_room"]    # is a second room, not slept in, worth points?
+GOOD_M2 = CONFIG["home"]["good_m2"]             # below it: -1 per 10 m² missing
+HAS_MOVE_IN = CONFIG["dates"]["move_in_from"] is not None    # without a date, starting early costs nothing
+MOVE_IN_FROM = CONFIG["dates"]["move_in_from"] or dt.date.today()
+MOVE_IN_TO = CONFIG["dates"]["move_in_to"]      # starting later: reject. None = any date
+GOOD_COMMUTE = CONFIG["commute"]["good_minutes"]        # above it: -0.5 per extra 10 min, half of that without a change
+MAX_COMMUTE = CONFIG["commute"]["max_minutes"]          # above it: reject
+MAX_DIRECT = CONFIG["commute"]["max_minutes_direct"]    # the same for a trip without changes
+CHANGE_COST = CONFIG["commute"]["points_per_change"]
+MIN_LEASE_MONTHS = CONFIG["dates"]["min_lease_months"]    # below it: reject
+GOOD_LEASE_MONTHS = CONFIG["dates"]["good_lease_months"]  # below it: emergencies only
+
+# The lanes: the only list, the web page reads it too. Order = order on the page. To add a priority, add a line of
+# kind "prio" where it belongs; before removing one, move its homes out. The other lanes are used by name in the code.
+LANES = {
+    "decide":   {"name": "To decide", "kind": "inbox", "hint": "Reviewed, and waiting for you."},
+    "top":      {"name": "Top", "kind": "prio", "hint": "Claude writes to these first."},
+    "good":     {"name": "Good", "kind": "prio", "hint": "Claude writes to these next."},
+    "backup":   {"name": "Backup", "kind": "prio", "hint": "Only if the better ones fall through."},
+    "waiting":  {"name": "Waiting", "kind": "contact", "hint": "You wrote, no answer yet."},
+    "talking":  {"name": "Talking", "kind": "contact", "hint": "They answered: chat, video call, viewing, contract."},
+    "rejected": {"name": "Rejected", "kind": "rejected", "hint": "Not for you. Nothing here comes back unless you move it."},
+    "gone":     {"name": "Gone", "kind": "gone", "hint": "Rented out or taken down. If one is listed again, it comes back to To decide."},
+}
+UNREVIEWED = "unreviewed"  # not a lane: never shown until the review is done
+# contact with the landlord -> the lane it leads to
+EVENTS = {"contacted": "waiting", "replied": "talking", "viewing": "talking", "offered": "talking", "signed": "talking",
+          "declined": "gone", "gone": "gone"}
+UNDO_HOURS = 24
+
+
+# ---------- storage ----------
+def load():
+    return json.loads(DB.read_text()) if DB.exists() else []
+
+
+def save(db):
+    db.sort(key=lambda x: x["qasa_id"])
+    tmp = DB.with_suffix(".tmp")
+    tmp.write_text(json.dumps(db, ensure_ascii=False, indent=2) + "\n")
+    tmp.replace(DB)
+
+
+@contextlib.contextmanager
+def locked():
+    """Every write goes through here, from the page and from this command: load, change and save while holding it."""
+    with open(ROOT / "data" / ".listings.lock", "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
+def find(db, qid):
+    for x in db:
+        if x["qasa_id"] == str(qid):
+            return x
+    return None
+
+
+# ---------- lanes ----------
+class Refused(Exception):
+    """A move that isn't allowed; the text says why."""
+
+
+def lane_of(x):
+    return (x.get("lane") or {}).get("now", UNREVIEWED)
+
+
+def kind_of(x):
+    return LANES.get(lane_of(x), {}).get("kind")
+
+
+def set_lane(x, to, by="claude", why=None, at=None):
+    """by: "us" (the user) or "claude". Homes moved in one go share the same `at`; undo goes by it."""
+    l = x.setdefault("lane", {"now": UNREVIEWED, "prio": None, "history": []})
+    if l["now"] == to:
+        return False
+    l["history"].append({"at": at or dt.datetime.now().isoformat(), "from": l["now"], "to": to, "by": by, "why": why or None,
+                         "prio_before": l["prio"]})
+    l["now"] = to
+    if to == "decide":
+        l["prio"] = None
+    elif LANES.get(to, {}).get("kind") == "prio":
+        l["prio"] = to      # kept after we've written, so it still shows how much they liked it
+    return True
+
+
+def auto_lane(x, to):
+    """A move that follows from an event. What the user rejected stays rejected."""
+    if lane_of(x) == "rejected":
+        print(f"{x['qasa_id']}: stays in Rejected", file=sys.stderr)
+        return False
+    return set_lane(x, to)
+
+
+def last_move(x):
+    return next((h for h in reversed((x.get("lane") or {}).get("history", [])) if not h.get("undone")), None)
+
+
+def move_homes(db, ids, to, by="claude", why=None, expect=None):
+    """expect: {id: lane} the caller believes in; refused if one has moved since. Returns the `at` of the move."""
+    if to not in LANES:
+        raise Refused(f"no lane called {to}: {', '.join(LANES)}")
+    xs = []
+    for i in ids:
+        x = find(db, i)
+        if not x:
+            raise Refused(f"unknown id {i}")
+        if lane_of(x) == UNREVIEWED and to != "gone":
+            raise Refused(f"{x['facts']['title']} isn't reviewed yet")
+        if expect and expect.get(str(i)) != lane_of(x):
+            raise Refused(f"{x['facts']['title']} was just moved to {LANES[lane_of(x)]['name']}")
+        xs.append(x)
+    at = dt.datetime.now().isoformat(timespec="microseconds")
+    return at if any([set_lane(x, to, by, why, at) for x in xs]) else None
+
+
+def set_why(db, ids, at, why):
+    done = 0
+    for x in db:
+        if x["qasa_id"] in ids:
+            for h in (x.get("lane") or {}).get("history", []):
+                if h["at"] == at and not h.get("undone"):
+                    h["why"] = why or None
+                    done += 1
+    if not done:
+        raise Refused("that move has been undone")
+
+
+def undoable(db):
+    """The last moves by the user that nothing has changed since: {at: [homes]}, newest first."""
+    since = (dt.datetime.now() - dt.timedelta(hours=UNDO_HOURS)).isoformat()
+    steps = {}
+    for x in db:
+        h = last_move(x)
+        if h and h["by"] == "us" and len(h["at"]) > 10 and h["at"] > since:
+            steps.setdefault(h["at"], []).append(x)
+    return dict(sorted(steps.items(), reverse=True))
+
+
+def undo(db, at=None):
+    steps = undoable(db)
+    at = at or next(iter(steps), None)
+    if at not in steps:
+        raise Refused("that move can't be undone: the home has moved again since" if at else "nothing to undo")
+    for x in steps[at]:
+        h = last_move(x)
+        h["undone"] = dt.datetime.now().isoformat(timespec="seconds")
+        x["lane"]["now"], x["lane"]["prio"] = h["from"], h["prio_before"]
+    return steps[at]
+
+
+# ---------- parsing helpers ----------
+def sek(s):
+    m = re.search(r"([\d][\d\s,. ]*)", s or "")
+    return int(re.sub(r"[^\d]", "", m.group(1))) if m else None
+
+
+def pairs(lines, labels):
+    """['Rent','SEK 16,500','Service fee','SEK 981'] -> {'Rent': 'SEK 16,500', ...} for known labels."""
+    out = {}
+    for i, l in enumerate(lines[:-1]):
+        if l in labels and l not in out:
+            out[l] = lines[i + 1]
+    return out
+
+
+def date_only(s):
+    return s[:10] if s else None
+
+
+# ---------- facts ----------
+def build_facts(raw):
+    a = raw.get("api") or {}
+    p = raw.get("page") or {}
+    traits = [t["type"] for t in a.get("traits") or []]
+    costs = p.get("costs_lines") or []
+    c = pairs(costs, {"Monthly cost", "Rent", "Service fee", "Deposit"})
+    # Additional costs: label/value pairs between "Additional costs" and "Deposit"
+    extra = {}
+    if "Additional costs" in costs:
+        i = costs.index("Additional costs") + 1
+        j = costs.index("Deposit") if "Deposit" in costs else len(costs)
+        blk = costs[i:j]
+        for k in range(0, len(blk) - 1, 2):
+            extra[blk[k]] = blk[k + 1]
+    ins = pairs(p.get("insights_lines") or [], {
+        "Listing published", "Listing views", "Number of applicants", "Open conversations",
+        "Typical response time", "Rent for similar homes"})
+    summary = " · ".join(p.get("summary_lines") or [])
+    furnished = (
+        "partial" if re.search(r"partially furnished", summary, re.I)
+        else "ask" if re.search(r"unfurnished \(flexible\)", summary, re.I)  # furnished is open for discussion
+        else "no" if re.search(r"unfurnished", summary, re.I)
+        else "yes" if ("furniture" in traits or re.search(r"furnished", summary, re.I))
+        else "unknown"
+    )
+    d = a.get("duration") or {}
+    loc = a.get("location") or {}
+    rent = a.get("rent")
+    fee = a.get("tenantBaseFee")
+    monthly = sek(c.get("Monthly cost")) or ((rent or 0) + (fee or 0)) or None
+    return {
+        "status": a.get("status"),
+        "title": p.get("title") or a.get("title"),
+        "summary": summary,
+        "type": a.get("type"),
+        "shared": a.get("shared"),
+        "furnished": furnished,
+        "rooms": a.get("roomCount"),
+        "bedrooms": a.get("bedroomCount"),
+        "m2": a.get("squareMeters"),
+        "floor": a.get("floor"),
+        "building_floors": a.get("buildingFloors"),
+        "rent": rent,
+        "service_fee": fee,
+        "monthly_total": monthly,
+        "additional_costs": extra,  # e.g. {"Electricity fee": "Included" | "To be set up by tenant" | "SEK 500"}
+        "deposit": sek(c.get("Deposit")),
+        "start_asap": d.get("startAsap"),
+        "start_date": date_only(d.get("startOptimal")),
+        "end_date": date_only(d.get("endOptimal")),
+        "until_further_notice": d.get("endUfn"),
+        "extension_possible": d.get("possibilityOfExtension"),
+        "firsthand": a.get("firsthand"),
+        "rental_type": a.get("rentalType"),
+        "max_tenants": a.get("tenantCount"),
+        "pets": "pets" in traits,
+        "smoking": "smoker" in traits,
+        "amenities": sorted(t for t in traits if t not in ("pets", "smoker")),
+        "rules": p.get("rules_lines") or [],
+        "build_year": a.get("buildYear"),
+        "energy_class": a.get("energyClass"),
+        "location": {
+            "lat": loc.get("latitude"), "lon": loc.get("longitude"),
+            "street": loc.get("route"), "postal_code": loc.get("postalCode"), "area": loc.get("locality"),
+        },
+        "nearby_stops": p.get("stops") or [],
+        "description": a.get("description"),
+        "description_en": p.get("page_description"),
+        "photos": p.get("photos") or [],
+        "landlord": (a.get("landlord") or {}).get("firstName"),
+        "landlord_professional": (a.get("landlord") or {}).get("professional"),
+        "published": date_only(a.get("publishedAt")),
+        "insights": {
+            "published_ago": ins.get("Listing published"),
+            "views": sek(ins.get("Listing views")),
+            "applicants": sek(ins.get("Number of applicants")),
+            "conversations": sek(ins.get("Open conversations")),
+            "response_time": ins.get("Typical response time"),
+            "similar_rent": ins.get("Rent for similar homes"),
+        },
+    }
+
+
+# ---------- commute ----------
+def start_of(x):
+    """Where the trips start: the map pin, unless the review has a better point (`start_at`: [lat, lon]), for when SL
+    sends you the long way round from the pin."""
+    p = (x.get("review") or {}).get("start_at")
+    return tuple(p) if p else (x["facts"]["location"]["lat"], x["facts"]["location"]["lon"])
+
+
+def run_commute(lat, lon):
+    out = subprocess.run([str(ROOT / "tools" / "commute"), f"{lat},{lon}"],
+                         capture_output=True, text=True, timeout=300)
+    if out.returncode != 0:
+        return {"error": out.stderr.strip()[-500:]}
+    c = json.loads(out.stdout)
+    for k in ("query", "resolved", "to"):
+        c.pop(k, None)
+    return c
+
+
+# ---------- contact sheet ----------
+def thumb_url(u, size=900):
+    # Qasa's image proxy (thumbor). fit-in keeps the whole picture: floor plans must not be cropped.
+    if "img.qasa.se" in u:
+        u = re.sub(r"^https://img\.qasa\.se/unsafe/[^h]*", "", u)
+    return f"https://img.qasa.se/unsafe/fit-in/{size}x{size}/{u}"
+
+
+def make_sheet(qid, photos, old=()):
+    """old: the addresses of the files already here. Where the ad now has another picture, download it again."""
+    if not photos:
+        return None
+    d = PHOTOS / qid
+    d.mkdir(parents=True, exist_ok=True)
+    files = []
+    for i, u in enumerate(photos, 1):
+        f = d / f"{i:02d}.jpg"
+        if i <= len(old) and old[i - 1].rsplit("/", 1)[-1] != u.rsplit("/", 1)[-1]:
+            f.unlink(missing_ok=True)
+        if not f.exists():
+            try:
+                req = urllib.request.Request(thumb_url(u), headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    f.write_bytes(r.read())
+            except Exception as e:  # keep going; one broken photo shouldn't block the sheet
+                print(f"  photo {i} failed: {e}", file=sys.stderr)
+                continue
+        files.append(f)
+    if not files:
+        return None
+    SHEETS.mkdir(parents=True, exist_ok=True)
+    out = SHEETS / f"{qid}.jpg"
+    cmd = ["magick", "montage"]
+    for f in files:
+        cmd += ["-label", f.stem, str(f)]
+    font = os.environ.get("SHEET_FONT")
+    cmd += ["-tile", "4x", "-geometry", "360x360+6+6", "-background", "white", "-pointsize", "22"]
+    cmd += (["-font", font] if font else []) + [str(out)]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:  # fonts can be missing: retry without labels
+        cmd = ["magick", "montage", *map(str, files), "-tile", "4x", "-geometry", "360x360+6+6",
+               "-background", "white", str(out)]
+        subprocess.run(cmd, check=True)
+    return str(out.relative_to(ROOT))
+
+
+# ---------- evaluation (mirror of criteria.md) ----------
+def commute_limit(c):
+    return MAX_DIRECT if c.get("changes_needed", c.get("changes")) == 0 else MAX_COMMUTE
+
+
+def time_cost(minutes, changes):
+    """Points a trip loses for its length."""
+    return max(0, minutes - GOOD_COMMUTE) / (20 if changes else 40)
+
+
+def trip_points(c):
+    """[(label, points)] for one way of the trip to work."""
+    out = []
+    if (c["minutes_max"] <= commute_limit(c) or not MUSTS["commute"]) and (n := round(time_cost(c["minutes_max"], c.get("changes_needed")), 1)):
+        out.append((f"commute up to {c['minutes_max']} min", -n))
+    if n := c.get("changes_needed"):
+        out.append((f"{n} change{'s' if n > 1 else ''} needed", -CHANGE_COST * n))
+    if (c.get("gap_max_min") or 0) > 17:  # a 15-min service measures 16-17
+        out.append((f"commute gaps up to {c['gap_max_min']} min", -1))
+    elif (c.get("gap_max_min") or 99) <= 10:
+        out.append((f"trip every ≤{c['gap_max_min']} min", 2))
+    if (c.get("walk_median_min") or 0) > 12:
+        out.append((f"walk ~{round(c['walk_median_min'])} min", -0.5))
+    return out
+
+
+def evaluate(x):
+    f, c, r = x.get("facts", {}), x.get("commute", {}) or {}, x.get("review", {}) or {}
+    fail, plus, minus, pts = [], [], [], [5.0]
+    to_check = []
+
+    def good(label, w=1):
+        plus.append(f"{label} (+{w:g})"); pts[0] += w
+
+    def bad(label, w=0.5):
+        minus.append(f"{label} (-{w:g})"); pts[0] -= w
+
+    am = set(f.get("amenities") or [])
+
+    if f.get("status") not in (None, "normal"):
+        fail.append(f"status={f.get('status')} (not listed)")
+    if f.get("shared"):
+        fail.append("shared / room in apartment")
+    if not MUSTS["furnished"]:
+        pass
+    elif f.get("furnished") == "no":
+        fail.append("unfurnished")
+    elif f.get("furnished") == "ask":
+        bad("unfurnished, but flexible")
+    elif f.get("furnished") == "partial":
+        bad("only partially furnished")
+    elif f.get("furnished") == "unknown":
+        bad("furnished? unknown")
+
+    m = f.get("monthly_total")
+    est = r.get("extra_costs_est") or 0
+    if m and m > TARGET_MONTHLY:
+        bad(f"{m} SEK/mo, over {TARGET_MONTHLY}", round((m - TARGET_MONTHLY) / 1000, 1))
+    if f.get("m2") and f["m2"] < GOOD_M2:
+        bad(f"small, {f['m2']:g} m²", round((GOOD_M2 - f["m2"]) / 10, 1))
+    # costs on top of the rent: one minus in total, however many reasons there are
+    extra = []
+    el = (f.get("additional_costs") or {}).get("Electricity fee")
+    if el is None:
+        if (r.get("included") or {}).get("electricity") != "included":
+            extra.append("electricity not stated (ask)")
+    elif not re.search(r"included", el, re.I):
+        extra.append(f"electricity not included ({el})")
+    if est:  # an estimate: informational, never a hard fail
+        extra.append(f"~{m + est if m else est} SEK/mo with est. extras (+{est})")
+    if extra:
+        bad(", ".join(extra))
+
+    start = f.get("start_date")
+    if start:
+        s = dt.date.fromisoformat(start)
+        if MOVE_IN_TO and s > MOVE_IN_TO:
+            fail.append(f"move-in {start} after {MOVE_IN_TO}")
+        elif HAS_MOVE_IN and s < MOVE_IN_FROM:
+            bad(f"move-in {start} before {MOVE_IN_FROM} (negotiate or pay overlap)")
+    elif f.get("start_asap") and HAS_MOVE_IN:
+        bad(f"move-in ASAP (negotiate {MOVE_IN_FROM})")
+    end = f.get("end_date")
+    if end and not f.get("until_further_notice"):
+        # count from when you could move in
+        first = max(dt.date.fromisoformat(start), MOVE_IN_FROM) if start else MOVE_IN_FROM
+        months = (dt.date.fromisoformat(end) - first).days / 30.4
+        label = f"fixed end {end}, ~{months:.0f} months for you"
+        if months < MIN_LEASE_MONTHS - 0.2:
+            fail.append(f"lease too short: {label}")
+        elif months < GOOD_LEASE_MONTHS - 0.2:
+            bad(f"emergencies only: {label}", 3)
+        else:
+            bad(label)
+
+    if c.get("error"):
+        bad("commute: error")
+    elif c and not c.get("trips_in_window"):  # nothing found isn't a pass
+        (fail.append if MUSTS["commute"] else bad)("commute: SL finds no trip to work")
+    elif c.get("minutes_max") is not None:
+        # both ways, and the worse one counts (the way to work on a tie)
+        ways = [("", c)] + ([("way home: ", c["back"])] if (c.get("back") or {}).get("minutes_max") is not None else [])
+        fail += [f"{way}commute up to {w['minutes_max']} min > {commute_limit(w)}" for way, w in ways if MUSTS["commute"] and w["minutes_max"] > commute_limit(w)]
+        way, points = min(((way, trip_points(w)) for way, w in ways), key=lambda p: sum(n for _, n in p[1]))
+        for label, n in points:
+            (good if n > 0 else bad)(way + label, abs(n))
+
+    if (f.get("max_tenants") or PEOPLE) < PEOPLE and r.get("tenants_ok") is not True:
+        to_check.append(f"Qasa says up to {f['max_tenants']} tenant{'s' if f['max_tenants'] > 1 else ''}: are {PEOPLE} people OK?")  # often just set wrongly: never a reject
+
+    dw = r.get("dishwasher")
+    if dw is True:
+        pass
+    elif dw == "amenity_only" or (dw is None and "dish_washer" in am):
+        bad("dishwasher: only in amenity list, not seen (verify)")
+    elif dw is None:  # nobody mentions one and the photos don't settle it: the landlord may have forgotten
+        bad("dishwasher: not mentioned (ask)")
+    elif MUSTS["dishwasher"]:
+        fail.append("no dishwasher")
+    else:
+        bad("no dishwasher")
+    if not f.get("photos"):
+        fail.append("no photos")
+
+    if r.get("floorplan"):
+        good("floor plan", 0.5)
+    # balcony: review.balcony (glazed|open|patio|none) beats the amenity flag
+    bal = r.get("balcony")
+    if bal == "glazed":
+        good("glazed balcony", 2)
+    elif bal in ("open", "patio"):
+        good("balcony/patio")
+    elif bal is None and ("balcony" in am or "patio" in am):
+        bad("balcony: listed but not checked in photos")
+    # bathroom: +1 separate shower, -0.5 shower over a tub, -2 tub with no shower
+    bath = r.get("bathroom")
+    if bath == "shower":
+        good("separate shower")
+    elif bath == "shower_over_tub":
+        bad("shower is over a bathtub")
+    elif bath == "bathtub":
+        bad("bathtub, no shower", 2)
+    # laundry: a washer AND dryer in the flat, or a shared laundry room; otherwise reject if it's a must.
+    # A shared room is rarely photographed, so there the amenity list is accepted.
+    la = r.get("laundry")
+    if la not in ("washer_dryer", "shared_room") and "shared_washing_area" in am:
+        la = "shared_room"
+    if la == "washer_dryer":
+        good("washer and dryer in flat")
+    elif la == "shared_room":
+        good("shared laundry room")
+    elif la == "washer_only":
+        (fail.append if MUSTS["laundry"] else bad)("washing machine but no dryer, and no shared laundry")
+    elif la == "none":
+        (fail.append if MUSTS["laundry"] else bad)("no laundry")
+    inc = r.get("included") or {}
+    utils = [k for k in ("electricity", "heating", "water", "internet") if inc.get(k) == "included"]
+    if utils:
+        good("included: " + ", ".join(utils))
+    for flag in r.get("red_flags") or []:
+        bad(f"RED FLAG: {flag}", 3)  # possible scam, outweighs any comfort
+    if r.get("for_sale") is True:
+        fail.append("for sale while rented: buyers' viewings, and you may have to move out")
+    if r.get("registration") is False:
+        (fail.append if MUSTS["registration"] else bad)("can't register the address (folkbokföring)")
+    if r.get("asks_prepayment") is True:
+        fail.append("asked to pay before a viewing (likely scam)")
+
+    study = r.get("study_room")
+    if study in (None, "unknown") and (f.get("bedrooms") or 0) >= 2:
+        study = True  # a 2nd bedroom is a study by definition
+    if study is True and WORK_ROOM:
+        good("room usable as study", 2)
+    if r.get("storage") in ("in_unit", "cellar", "both"):
+        good(f"storage ({r['storage']})")
+    lo = r.get("lease_outlook")
+    # +2 needs both: no end date, and a reason stated in the text that points to years
+    if lo == "long" and f.get("until_further_notice") and r.get("landlord_reason"):
+        good(f"until further notice, good reason: {r['landlord_reason']}", 2)
+    elif lo == "fixed" and not (end and not f.get("until_further_notice")):
+        bad("fixed-term sublet")  # a stated end date already costs its own minus
+    if r.get("condition") in ("new", "good"):
+        good(f"condition {r['condition']}")
+    elif r.get("condition") == "worn":
+        bad("worn condition")
+    # things only the user (looking at the photos / asking the landlord) can settle
+    if dw == "amenity_only" or (dw is None and "dish_washer" in am):
+        to_check.append("dishwasher: only the amenity list says so; check the kitchen photos or ask")
+    elif dw is None:
+        to_check.append("dishwasher: not mentioned, maybe forgotten; ask the landlord")
+    if bal in (None, "unknown") and ("balcony" in am or "patio" in am):
+        to_check.append("balcony: listed but not visible; ask whether it's glazed")
+    if r.get("bathroom") in (None, "unknown"):
+        to_check.append("bathroom: shower or bathtub? not visible")
+    if MUSTS["furnished"] and f.get("furnished") == "ask":
+        to_check.append("furniture: listed as unfurnished but flexible; would they rent it furnished?")
+    if r.get("registration") in (None, "unknown"):
+        to_check.append("folkbokföring: can the address be registered?")
+    if la not in ("washer_dryer", "shared_room", "washer_only", "none"):
+        hint = "washer and dryer only in the amenity list" if {"washing_machine", "tumble_dryer"} <= am else "not clear"
+        to_check.append(f"laundry: {hint}; ask for washer + dryer or a shared laundry room")
+    if el is None and (r.get("included") or {}).get("electricity") in (None, "unknown"):
+        to_check.append("electricity: included? not stated")
+    if HAS_MOVE_IN and (f.get("start_asap") or (start and dt.date.fromisoformat(start) < MOVE_IN_FROM)):
+        to_check.append(f"move-in: can it start {MOVE_IN_FROM}?")
+    if WORK_ROOM and study in (None, "unknown"):
+        to_check.append("study room: is there a room to work in?")
+    to_check += r.get("to_check") or []   # manual items from the review
+
+    # score is always computed (so a gone/failed listing still shows how good it was); pass = no hard_fail
+    score = round(pts[0], 1)
+    return {"pass": not fail, "hard_fail": fail, "plus": plus, "minus": minus, "score": score, "to_check": to_check,
+            "provisional": not r.get("reviewed_at")}  # not fully reviewed yet
+
+
+# ---------- commands ----------
+def cmd_ingest(args):
+    import argparse
+    ap = argparse.ArgumentParser(prog="listings ingest")
+    ap.add_argument("raw")
+    ap.add_argument("--source", default="search")
+    ap.add_argument("--saved")
+    ap.add_argument("--no-commute", action="store_true")
+    ap.add_argument("--no-sheet", action="store_true")
+    a = ap.parse_args(args)
+    raw = json.loads(Path(a.raw).read_text())
+    if isinstance(raw, str):
+        raw = json.loads(raw)
+    if raw.get("error"):
+        sys.exit(f"extract error: {raw['error']}")
+    if not raw.get("api"):
+        sys.exit(f"no API data (api_error={raw.get('api_error')}); is the page logged in / not rate limited?")
+    qid = str(raw["id"])
+    facts = build_facts(raw)
+    st, loc = facts["status"], facts["location"]
+    if st not in (None, "normal"):
+        print(f"[{qid}] status={st}: GONE (still evaluated in full, it may come back)", file=sys.stderr)
+    # the slow part comes before the lock, so nobody else has to wait for it
+    fresh = {"fetched_at": raw.get("fetched_at"), "facts": facts}
+    if not a.no_commute and loc.get("lat"):
+        print(f"[{qid}] commute…", file=sys.stderr)
+        fresh["commute"] = run_commute(*start_of({"facts": fresh["facts"], "review": (find(load(), qid) or {}).get("review")}))
+    if not a.no_sheet:
+        print(f"[{qid}] contact sheet…", file=sys.stderr)
+        fresh["photo_sheet"] = make_sheet(qid, facts["photos"], ((find(load(), qid) or {}).get("facts") or {}).get("photos") or [])
+    with locked():
+        db = load()
+        x = find(db, qid)
+        if not x:
+            x = {"qasa_id": qid, "url": raw["url"], "source": a.source, "saved": a.saved,
+                 "lane": {"now": UNREVIEWED, "prio": None, "history": []},
+                 "review": {}, "tracking": {"history": [], "next_action": None, "next_action_due": None}}
+            db.append(x)
+        if a.saved:
+            x["saved"] = a.saved
+        x.update(fresh)
+        log = x["tracking"].setdefault("history", [])
+        last = log[-1]["event"] if log else None
+        note = lambda event, why: log.append({"date": dt.date.today().isoformat(), "event": event, "note": why})
+        if st not in (None, "normal") and last not in ("signed", "declined", "gone"):
+            note("gone", st)
+            auto_lane(x, "gone")
+        elif st == "normal" and (last == "gone" or last is None and lane_of(x) == "gone"):
+            note("back on market", None)
+            auto_lane(x, "decide" if x["review"].get("reviewed_at") else UNREVIEWED)
+            print(f"[{qid}] BACK ON THE MARKET", file=sys.stderr)
+        x["eval"] = evaluate(x)
+        x["eval"]["provisional"] = not x.get("review", {}).get("reviewed_at")
+        save(db)
+    print(json.dumps({"qasa_id": qid, "title": x["facts"]["title"], "photo_sheet": x.get("photo_sheet"),
+                      "eval": x["eval"]}, ensure_ascii=False, indent=2))
+
+
+def cmd_commute(args):
+    """listings commute [<id>...] — re-check the SL commute both ways (all homes by default), 4 at a time."""
+    import concurrent.futures as cf
+    db = load()
+    xs = [x for x in db if (not args or x["qasa_id"] in args) and x["facts"]["location"].get("lat")]
+    with cf.ThreadPoolExecutor(4) as ex:
+        res = list(ex.map(lambda x: run_commute(*start_of(x)), xs))
+    with locked():
+        db = load()
+        for old, c in zip(xs, res):
+            x = find(db, old["qasa_id"])
+            if c.get("error"):
+                print(f"{x['qasa_id']} FAILED, kept the old result: {c['error'][-200:]}", file=sys.stderr)
+                continue
+            x["commute"] = c
+            x["eval"] = {**evaluate(x), "provisional": not x["review"].get("reviewed_at")}
+        save(db)
+
+
+def cmd_review(args):
+    qid, patch = args[0], json.loads(args[1])
+    db = load()
+    x = find(db, qid) or sys.exit(f"unknown id {qid}")
+    x.setdefault("review", {}).update(patch)
+    x["review"]["reviewed_at"] = dt.date.today().isoformat()
+    x["eval"] = evaluate(x)
+    if lane_of(x) == UNREVIEWED:
+        set_lane(x, "decide")
+    save(db)
+    print(report_block(x))
+
+
+def cmd_track(args):
+    import argparse
+    ap = argparse.ArgumentParser(prog="listings track")
+    ap.add_argument("id")
+    ap.add_argument("event", choices=list(EVENTS))
+    ap.add_argument("note", nargs="*")
+    ap.add_argument("--date", type=dt.date.fromisoformat, default=dt.date.today(), help="when it happened")
+    ap.add_argument("--conversation", help="Qasa conversation id")
+    ap.add_argument("--next", help="what to do next")
+    ap.add_argument("--due", type=dt.date.fromisoformat, help="when to do it")
+    a = ap.parse_intermixed_args(args)
+    db = load()
+    x = find(db, a.id) or sys.exit(f"unknown id {a.id}")
+    t = x.setdefault("tracking", {"history": []})
+    t.setdefault("history", []).append(
+        {"date": a.date.isoformat(), "event": a.event, "note": " ".join(a.note) or None})
+    if not (a.event == "contacted" and lane_of(x) == "talking"):   # writing again doesn't end a conversation
+        auto_lane(x, EVENTS[a.event])
+    if a.event == "contacted":
+        t.pop("draft", None)  # sent
+    if a.conversation:
+        t["conversation"] = f"https://qasa.com/se/en/messages/{a.conversation}"
+    t["next_action"] = a.next
+    t["next_action_due"] = a.due.isoformat() if a.due else None
+    save(db)
+    print(f"{x['facts']['title']}: {a.event}, now in {LANES[lane_of(x)]['name'] if lane_of(x) in LANES else lane_of(x)}")
+
+
+def message_date(when, fetched):
+    """Qasa's '15:23', 'Yesterday 21:48', 'Wednesday 22:50', '11 December 21:28' -> 'YYYY-MM-DDTHH:MM'."""
+    *day, clock = (when or "").split()
+    d = fetched.date()
+    word = " ".join(day)
+    names = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+    if word == "Yesterday":
+        d -= dt.timedelta(days=1)
+    elif word in names:
+        d -= dt.timedelta(days=(d.weekday() - names.index(word)) % 7 or 7)
+    elif word and word != "Today":
+        parts = word.replace(",", "").split()
+        year = int(parts[2]) if len(parts) > 2 else d.year
+        x = dt.datetime.strptime(f"{parts[0]} {parts[1][:3]} {year}", "%d %b %Y").date()
+        d = x if len(parts) > 2 or x <= d else x.replace(year=year - 1)
+    return f"{d.isoformat()}T{clock}"
+
+
+def cmd_messages(args):
+    """listings messages <file> — save whole conversations (from tools/qasa-conversations.js) with their homes."""
+    doc = json.loads(Path(args[0]).read_text())
+    fetched = dt.datetime.fromisoformat(doc["fetched_at"].replace("Z", "+00:00")).astimezone()
+    db = load()
+    for c in doc["conversations"]:
+        # without a link to the home (the page was still loading), go by the conversation we already know
+        link = f"https://qasa.com/se/en/messages/{c.get('conversation')}"
+        x = find(db, c["qasa_id"]) if c.get("qasa_id") else next((x for x in db if x["tracking"].get("conversation") == link), None)
+        if not x:
+            print(f"{' / '.join(c['row'])}: not one of the saved homes, skipped")
+            continue
+        t = x["tracking"]
+        old = t.get("messages") or []
+        new = [{"date": message_date(m["when"], fetched), "from": m["from"], "text": m["text"],
+                **({"read": m["read"]} if "read" in m else {})} for m in c["messages"]]
+        if len(new) < len(old):
+            print(f"{x['facts']['title']}: Qasa shows fewer messages than saved, kept ours", file=sys.stderr)
+            continue
+        t["messages"] = new
+        t["conversation"] = f"https://qasa.com/se/en/messages/{c['conversation']}"
+        seen = {o["text"] for o in old}
+        fresh = [m for m in new if m["from"] == "landlord" and m["text"] not in seen]
+        if fresh and lane_of(x) != "gone":
+            auto_lane(x, "talking")
+        elif len(new) > len(old) and kind_of(x) in ("inbox", "prio"):
+            auto_lane(x, "waiting")
+        print(f"{x['facts']['title']} · {x['facts'].get('landlord')}: {len(new)} messages" + (f", NEW from them: {fresh[-1]['text'][:80]}" if old and fresh else ""))
+    for u in doc.get("unread", []):
+        print("UNREAD, not opened:", " / ".join(u))
+    save(db)
+
+
+def cmd_waiting(args):
+    """Open conversations, most urgent first."""
+    today = dt.date.today()
+    xs = [x for x in load() if kind_of(x) == "contact"]
+    if not xs:
+        print("no open conversations")
+    for x in sorted(xs, key=lambda x: x["tracking"].get("next_action_due") or "9999"):
+        t = x["tracking"]
+        last = t["history"][-1] if t.get("history") else {"date": last_move(x)["at"][:10], "event": "moved here"}
+        ago = (today - dt.date.fromisoformat(last["date"])).days
+        due = t.get("next_action_due")
+        when = "" if not due else f" (due {due}{', OVERDUE' if due < today.isoformat() else ''})"
+        print(f"{x['qasa_id']} {x['facts']['title']} · {x['facts'].get('landlord')} · {LANES[lane_of(x)]['name']}, {last['event']} {ago} days ago"
+              f" · next: {t.get('next_action') or '-'}{when}\n   {t.get('conversation') or x['url']}")
+
+def cmd_move(args):
+    """listings move <id> <lane> [why…] [--us]"""
+    us = "--us" in args
+    args = [a for a in args if a != "--us"]
+    if len(args) < 2:
+        sys.exit(f"listings move <id> <lane> [why] [--us]   lanes: {', '.join(LANES)}")
+    db, why = load(), " ".join(args[2:]) or None
+    try:
+        at = move_homes(db, [args[0]], args[1], "us" if us else "claude", why)
+    except Refused as e:
+        sys.exit(str(e))
+    x = find(db, args[0])
+    if not at and why:      # already there: just the reason is new
+        last_move(x)["why"] = why
+    save(db)
+    print(f"{x['facts']['title']}: {'now' if at else 'already'} in {LANES[args[1]]['name']}")
+
+
+def cmd_lanes(args):
+    """listings lanes [<lane>…] — the homes in each lane, best first."""
+    db = load()
+    for k in args or LANES:
+        xs = sorted((x for x in db if lane_of(x) == k), key=lambda x: -x["eval"]["score"])
+        print(f"{LANES[k]['name'] if k in LANES else k} ({k}): {len(xs)}")
+        for x in xs:
+            f, h = x["facts"], last_move(x) or {}
+            print(f"  {x['qasa_id']:>8} {x['eval']['score']:>5} {f['title'][:34]:<34} {f['m2'] or 0:g}m² {f['monthly_total']} SEK"
+                  + (f" | {'; '.join(x['eval']['hard_fail'])}" if x["eval"]["hard_fail"] else "")
+                  + (f" | “{h['why']}”" if h.get("why") else ""))
+    lost = [x["qasa_id"] for x in db if lane_of(x) not in (*LANES, UNREVIEWED)]
+    if lost:
+        print("IN A LANE THAT NO LONGER EXISTS, move them:", ", ".join(lost))
+
+
+def cmd_todo(args):
+    """What the user needs to check, for every listing still in play (passing, or gone but good)."""
+    db = load()
+    for x in sorted(db, key=lambda x: (not x.get("eval", {}).get("pass"), -(x.get("eval", {}).get("score") or 0))):
+        e = x.get("eval", {})
+        if not e.get("to_check") or lane_of(x) == "rejected":
+            continue
+        # only listings in play: passing, or failing *only* because they're gone
+        if not e.get("pass") and not all(h.startswith("status=") for h in e.get("hard_fail", [])):
+            continue
+        tag = "PASS" if e.get("pass") else ("GONE" if lane_of(x) == "gone" else "FAIL")
+        print(f"{x['qasa_id']} {tag} {e.get('score')} · {x['facts']['title']}  {x['url']}")
+        for t in e["to_check"]:
+            print(f"   - {t}")
+
+
+# ---------- which room a photo shows ----------
+ROOMS = ("kitchen", "living", "dining", "bedroom", "study", "bathroom", "toilet", "hall", "laundry",
+         "storage", "balcony", "exterior", "view", "floorplan", "screenshot", "other")
+
+
+def photo_hash(path):
+    return hashlib.sha1(path.read_bytes()).hexdigest()[:16]
+
+
+def set_room(db, qid, sha, room):
+    """A person's correction of the classifier. Kept by the picture's hash, apart from the review and the inventory, so
+    neither a new inventory nor a new review touches it, and it follows the picture when the ad's photos move around."""
+    x = find(db, qid)
+    if not x or room not in ROOMS or sha not in {photo_hash(p) for p in (PHOTOS / x["qasa_id"]).glob("[0-9][0-9].jpg")}:
+        raise Refused("that photo or room isn't there any more")
+    x.setdefault("photo_rooms", {})[sha] = room
+
+
+def set_ours(db, qid, name=None, note=None):
+    """What the user calls a home, and their own notes on it. Apart from the review, so a new review keeps both.
+    None leaves a field as it is, empty removes it (the name then goes back to the review's nickname)."""
+    x = find(db, qid)
+    if not x:
+        raise Refused("that home isn't there any more")
+    ours = dict(x.get("ours") or {})
+    for k, v, most in (("name", name, 60), ("note", note, 5000)):
+        if v is None:
+            continue
+        v = " ".join(v.split()) if k == "name" else v.strip()
+        if len(v) > most:
+            raise Refused(f"that {k} is too long")
+        if v:
+            ours[k] = v
+        else:
+            ours.pop(k, None)
+    x.pop("ours", None)
+    if ours:
+        x["ours"] = ours
+
+
+DRAFTS = {"draft": "Qasa", "wa": "WhatsApp"}  # a home can have one of each: Claude sends the first, they send the second
+
+
+def set_draft(db, qid, text=None, ok=None, kind="draft", sent=False, no=None):
+    """The user edits a draft on the page (text), approves it (ok), or says they sent the WhatsApp one (sent).
+    Changing the text takes the approval away."""
+    x = find(db, qid)
+    d = x and kind in DRAFTS and x["tracking"].get(kind)
+    if not d:
+        raise Refused("that draft isn't there any more")
+    if text is not None and text.strip() != d["text"]:
+        if len(text) > 2000:
+            raise Refused("a message can have at most 2,000 characters")
+        d.update(text=text.strip(), edited=True, ok=None)
+    if (ok or sent) and not d["text"]:
+        raise Refused("the message is empty")
+    if ok is not None and kind == "draft":
+        d["ok"] = dt.datetime.now().isoformat(timespec="seconds") if ok else None
+    if no is not None:  # rejected: Claude has to write another one
+        d["no"] = dt.datetime.now().isoformat(timespec="seconds") if no else None
+    if ok or no:
+        d["ok" if no else "no"] = None
+    if sent and kind == "wa":
+        add_whatsapp(x, "us", d["text"])
+        del x["tracking"]["wa"]
+
+
+def add_whatsapp(x, who, text):
+    """WhatsApp messages are kept apart from the Qasa ones, which are replaced each time the conversation is saved."""
+    x["tracking"].setdefault("whatsapp", []).append(
+        {"date": dt.datetime.now().isoformat(timespec="minutes"), "from": who, "text": text.strip(), "on": "WhatsApp"})
+
+
+def cmd_draft(args):
+    """listings draft <id> [<file>|-] [--whatsapp <phone>] [--note "<what to know>"] [--force]"""
+    import argparse
+    ap = argparse.ArgumentParser(prog="listings draft")
+    ap.add_argument("id")
+    ap.add_argument("file", nargs="?")
+    ap.add_argument("--whatsapp", metavar="PHONE", help="the landlord's number, with +46: a WhatsApp message they send themselves")
+    ap.add_argument("--note")
+    ap.add_argument("--force", action="store_true")
+    a = ap.parse_args(args)
+    kind = "wa" if a.whatsapp else "draft"
+    db = load()
+    x = find(db, a.id) or sys.exit(f"unknown id {a.id}")
+    t = x["tracking"]
+    if not a.file:
+        if not any(t.get(k) for k in DRAFTS):
+            sys.exit("no draft")
+        for k, name in DRAFTS.items():
+            if d := t.get(k):
+                state = "they send it themselves" if k == "wa" else "APPROVED " + d["ok"] if d["ok"] else "NOT APPROVED"
+                state = "REJECTED, write another one" if d.get("no") else state
+                print(f"{name}: {state}{', edited by them' if d['edited'] else ''}\n---\n{d['text']}\n")
+        return
+    old = t.get(kind)
+    if old and (old["edited"] or old["ok"]) and not old.get("no") and not a.force:
+        sys.exit("they edited or approved this draft: read it first (listings draft <id>), then --force if they asked for a new one")
+    text = (sys.stdin.read() if a.file == "-" else Path(a.file).read_text()).strip()
+    if not 0 < len(text) <= 2000:
+        sys.exit("a message has 1 to 2,000 characters")
+    t[kind] = {"text": text, "note": a.note, "at": dt.datetime.now().isoformat(timespec="microseconds"), "edited": False, "ok": None}
+    if a.whatsapp:
+        phone = re.sub(r"\D", "", a.whatsapp)
+        if not a.whatsapp.startswith("+") or not 8 <= len(phone) <= 15:
+            sys.exit("the number needs its country code, like +46 70 000 00 00")
+        t[kind]["phone"] = "+" + phone
+    save(db)
+    print(f"{x['facts']['title']}: {DRAFTS[kind]} draft on the page, {len(text)} characters")
+
+
+def cmd_drafts(args):
+    for x in load():
+        for k, name in DRAFTS.items():
+            if d := x["tracking"].get(k):
+                state = "for them to send" if k == "wa" else "APPROVED " + d["ok"] if d["ok"] else "not approved"
+                state = "REJECTED, write another one" if d.get("no") else state
+                print(f"{x['qasa_id']} {x['facts']['title']} · {x['facts'].get('landlord')} · {name}: {state}{', edited by them' if d['edited'] else ''}")
+
+
+def cmd_whatsapp(args):
+    """listings whatsapp <id> <us|landlord> [--at YYYY-MM-DDTHH:MM] <text>: a WhatsApp message they told us about"""
+    if len(args) < 3 or args[1] not in ("us", "landlord"):
+        sys.exit(cmd_whatsapp.__doc__)
+    at = None
+    if args[2] == "--at":
+        at = dt.datetime.fromisoformat(args[3]).isoformat(timespec="minutes")
+        args = args[:2] + args[4:]
+    db = load()
+    x = find(db, args[0]) or sys.exit(f"unknown id {args[0]}")
+    add_whatsapp(x, args[1], " ".join(args[2:]))
+    if at:
+        x["tracking"]["whatsapp"][-1]["date"] = at
+    save(db)
+
+
+def find_call(db, qid, key):
+    x = find(db, qid)
+    c = x and next((c for c in x["tracking"].get("calls") or [] if c["key"] == key), None)
+    if not c:
+        raise Refused("that call isn't there any more")
+    return c
+
+
+def set_call(db, qid, key, field=None, text=None, done=None):
+    """What they write during a call: the answer to question N (field "0", "1"...) or "notes". done: it took place."""
+    c = find_call(db, qid, key)
+    if text is not None:
+        if len(text) > 5000:
+            raise Refused("that's too long")
+        if field == "notes":
+            c["notes"] = text.strip()
+        elif str(field).isdigit() and int(field) < len(c["ask"]):
+            c["ask"][int(field)]["a"] = text.strip()
+        else:
+            raise Refused("that question isn't there any more")
+    if done is not None:
+        c["done"] = dt.datetime.now().isoformat(timespec="minutes") if done else None
+
+
+def cmd_call(args):
+    """listings call <id> <YYYY-MM-DDTHH:MM> <brief.json> [--kind call|viewing] [--how WhatsApp] [--phone +46…]: book one
+    listings call <id> <key> --at <YYYY-MM-DDTHH:MM> | --brief <file> | --cancel: change one (answers are kept)
+    The brief: {"goal": "…", "know": ["…"], "say": [["if they ask…", "answer"]], "ask": [{"q": "…", "why": "…", "must": true}], "end": ["…"]}"""
+    import argparse
+    ap = argparse.ArgumentParser(prog="listings call", description=cmd_call.__doc__)
+    ap.add_argument("id")
+    ap.add_argument("when")
+    ap.add_argument("file", nargs="?")
+    ap.add_argument("--kind", choices=("call", "viewing"), default="call")
+    ap.add_argument("--how")
+    ap.add_argument("--phone")
+    ap.add_argument("--at", type=dt.datetime.fromisoformat)
+    ap.add_argument("--brief")
+    ap.add_argument("--cancel", action="store_true")
+    a = ap.parse_args(args)
+    db = load()
+    x = find(db, a.id) or sys.exit(f"unknown id {a.id}")
+    calls = x["tracking"].setdefault("calls", [])
+
+    def brief(path, old=()):
+        doc, said = json.loads(Path(path).read_text()), {q["q"]: q.get("a", "") for q in old}
+        return {"goal": doc.get("goal"), "know": doc.get("know") or [], "say": doc.get("say") or [], "end": doc.get("end") or [],
+                "ask": [{"q": q["q"], "why": q.get("why"), "must": bool(q.get("must")), "a": said.pop(q["q"], "")} for q in doc["ask"]]
+                + [{"q": q, "why": None, "must": False, "a": t} for q, t in said.items() if t]}
+    if c := next((c for c in calls if c["key"] == a.when), None):
+        if a.cancel:
+            calls.remove(c)
+        if a.at:
+            c["at"] = a.at.isoformat(timespec="minutes")
+        if a.brief:
+            c.update(brief(a.brief, c["ask"]))
+    else:
+        at = dt.datetime.fromisoformat(a.when)
+        c = {"key": dt.datetime.now().strftime("%Y%m%d%H%M%S"), "kind": a.kind, "at": at.isoformat(timespec="minutes"), "how": a.how,
+             "phone": a.phone, "notes": "", "done": None, **brief(a.file or sys.exit("which brief?"))}
+        calls.append(c)
+    save(db)
+    print(f"{x['facts']['title']}: {c['kind']} {c['key']} on {c['at']}{' cancelled' if a.cancel else ''}")
+
+
+def cmd_calls(args):
+    """Every call and viewing with what they wrote, by date."""
+    for x, c in sorted(((x, c) for x in load() for c in x["tracking"].get("calls") or []), key=lambda p: p[1]["at"]):
+        print(f"{c['at']} {c['kind']}{' via ' + c['how'] if c['how'] else ''} · {x['qasa_id']} {x['facts']['title']} · {x['facts'].get('landlord')} · key {c['key']}{' · DONE ' + c['done'] if c['done'] else ''}")
+        for q in c["ask"]:
+            print(f"   {'!' if q['must'] else '-'} {q['q']}\n       {q['a'] or '(no answer yet)'}")
+        if c["notes"]:
+            print("   NOTES: " + c["notes"])
+
+
+def cmd_note(args):
+    """listings note <id> <text> | listings note <id> --name <name>: only for what the user said."""
+    if len(args) < 2:
+        sys.exit(cmd_note.__doc__)
+    db = load()
+    try:
+        if args[1] == "--name":
+            set_ours(db, args[0], name=" ".join(args[2:]))
+        else:
+            set_ours(db, args[0], note=" ".join(args[1:]))
+    except Refused as e:
+        sys.exit(str(e))
+    save(db)
+
+
+def cmd_room(args):
+    if len(args) != 3:
+        sys.exit(f"listings room <id> <hash> <room>   rooms: {', '.join(ROOMS)}")
+    db = load()
+    try:
+        set_room(db, *args)
+    except Refused as e:
+        sys.exit(str(e))
+    save(db)
+
+
+CONF = {"low": 1, "medium": 2, "high": 3}
+
+
+def merge_inventory(doc):
+    """per-photo observations -> {items: {name: {photos, details, confidence}}, rooms, features}"""
+    items, rooms = {}, {}
+    for ph in doc.get("photos", []):
+        n = str(ph.get("photo", "")).zfill(2)
+        rooms[n] = ph.get("room")
+        for it in ph.get("items", []):
+            name = it.get("item", "other")
+            if name == "other":
+                name = "other:" + (it.get("detail") or "?")[:40]
+            e = items.setdefault(name, {"photos": [], "details": [], "confidence": "low"})
+            e["photos"].append(n)
+            if it.get("detail") and it["detail"] not in e["details"]:
+                e["details"].append(it["detail"])
+            if CONF.get(it.get("confidence"), 1) > CONF[e["confidence"]]:
+                e["confidence"] = it.get("confidence")
+    feats = {}
+    for ph in doc.get("photos", []):
+        for k, v in (ph.get("features") or {}).items():
+            feats.setdefault(k, {}).setdefault(v, []).append(str(ph.get("photo")).zfill(2))
+    return {"items": items, "rooms": rooms, "features": feats,
+            "notes": {str(ph.get("photo")).zfill(2): ph["notes"] for ph in doc.get("photos", []) if ph.get("notes")}}
+
+
+def suggest_from_inventory(inv):
+    """High-confidence sightings -> review field suggestions."""
+    it = inv["items"]
+    hi = lambda k: k in it and it[k]["confidence"] == "high"
+    sug = {}
+    if hi("dishwasher"):
+        sug["dishwasher"] = True
+    if hi("floorplan_drawing") or "floorplan" in inv["rooms"].values():
+        sug["floorplan"] = True
+    if hi("balcony"):
+        d = " ".join(it["balcony"]["details"]).lower()
+        sug["balcony"] = "glazed" if "glazed" in d else "open" if "open" in d else None
+    shower, tub = hi("shower"), hi("bathtub")
+    sd = " ".join(it["shower"]["details"]).lower() if shower else ""
+    if any(w in sd for w in ("walk-in", "walk in", "cabin")):
+        sug["bathroom"] = "shower"
+    elif "over" in sd:
+        sug["bathroom"] = "shower_over_tub"
+    elif shower and "bathtub" not in it:
+        sug["bathroom"] = "shower"
+    elif tub and "shower" not in it:
+        sug["bathroom"] = "bathtub"
+    # shower + tub with no clear layout: left for the reviewer
+    if hi("washing_machine") and hi("tumble_dryer"):  # a combined machine is left for the reviewer to confirm
+        sug["laundry"] = "washer_dryer"
+    if "study" in inv["rooms"].values():
+        sug["study_room"] = True
+    if hi("storage_closet") or hi("wardrobe") and "walk_in" in " ".join(it["wardrobe"]["details"]).lower():
+        sug["storage"] = "in_unit"
+    return {k: v for k, v in sug.items() if v is not None}
+
+
+def cmd_inventory(args):
+    """listings inventory <id> [file] — merge a per-photo inventory (from inventory.md) into the review."""
+    qid = args[0]
+    path = Path(args[1]) if len(args) > 1 else ROOT / "data" / "inventory" / f"{qid}.json"
+    doc = json.loads(path.read_text())
+    db = load()
+    x = find(db, qid) or sys.exit(f"unknown id {qid}")
+    # sanity: one entry per photo, no duplicates, no gaps (catches photo-number mix-ups)
+    want = [f"{i:02d}" for i in range(1, len(x["facts"]["photos"]) + 1)]
+    got = [str(p.get("photo", "")).zfill(2) for p in doc.get("photos", [])]
+    dup = sorted({n for n in got if got.count(n) > 1})
+    missing = [n for n in want if n not in got]
+    no_caption = [str(p.get("photo")) for p in doc.get("photos", []) if not p.get("caption")]
+    if dup or missing or no_caption:
+        sys.exit(f"inventory rejected: duplicates={dup} missing={missing} without caption={no_caption}. "
+                 "Redo it: one photo at a time, one entry each.")
+    r = x.setdefault("review", {})
+    inv = merge_inventory(doc)
+    r["inventory"] = inv
+    applied = {}
+    for k, v in suggest_from_inventory(inv).items():
+        if r.get(k) in (None, "unknown", "amenity_only"):   # never override a reviewer's decision
+            r[k] = v
+            applied[k] = v
+    x["eval"] = evaluate(x)
+    save(db)
+    print(f"inventory: {len(inv['items'])} item types from {len(inv['rooms'])} photos; filled: {applied or 'nothing'}")
+    print(report_block(x))
+
+
+def cmd_eval(args):
+    db = load()
+    for x in db:
+        if not args or x["qasa_id"] in args:
+            x["eval"] = evaluate(x)
+    save(db)
+
+
+def _get(qid):
+    x = find(load(), qid)
+    if not x:
+        sys.exit(f"unknown id {qid}")
+    return x
+
+
+def cmd_brief(args):
+    """Everything needed for the review step, in one print."""
+    x = _get(args[0])
+    f = x["facts"]
+    print(f"# {x['qasa_id']} · {f['title']} — {f['summary']}")
+    if (x.get("ours") or {}).get("note"):
+        print(f"THE USER'S NOTES: {x['ours']['note']}")
+    print(f"monthly {f['monthly_total']} (rent {f['rent']} + fee {f['service_fee']}), deposit {f['deposit']}")
+    print(f"additional costs: {json.dumps(f['additional_costs'], ensure_ascii=False) or '{}'}  (empty = not stated)")
+    print(f"dates: start {f['start_date'] or ('ASAP' if f['start_asap'] else '?')} → "
+          f"{'until further notice' if f['until_further_notice'] else f['end_date']}")
+    print(f"rules: {', '.join(f['rules'])}")
+    print(f"amenities: {', '.join(f['amenities'])}")
+    print(f"eval so far: {json.dumps(x.get('eval'), ensure_ascii=False)}")
+    print(f"photo sheet: {x.get('photo_sheet')}  ({len(f['photos'])} photos)")
+    inv = ((x.get("review") or {}).get("inventory") or {}).get("items") or {}
+    for k, v in sorted(inv.items()):
+        print(f"  inv {k}: {v['confidence']} [{','.join(v['photos'])}] {' | '.join(v['details'])}")
+    print("\n--- description (EN) ---\n" + (f.get("description_en") or "(none)"))
+    if f.get("description") and f.get("description") != f.get("description_en"):
+        print("\n--- description (original) ---\n" + f["description"])
+
+
+def report_block(x):
+    f, c, r, e = x["facts"], x.get("commute") or {}, x.get("review") or {}, x.get("eval") or {}
+    c = {k: (round(v) if isinstance(v, float) else v) for k, v in c.items()}
+    inc = r.get("included") or {}
+    inc_s = ", ".join(f"{k} {v}" for k, v in inc.items() if v != "unknown") or "nothing stated"
+    yn = lambda v: "yes" if v is True else "no" if v is False else "?"
+    dates = (f"{f['start_date'] or ('ASAP' if f['start_asap'] else '?')} → "
+             f"{'until further notice' if f['until_further_notice'] else f['end_date']}")
+    gone = f.get("status") not in (None, "normal")
+    verdict = (f"FAIL (would score {e.get('score')}): {'; '.join(e['hard_fail'])}" if e.get("hard_fail")
+               else f"PASS score {e.get('score')}")
+    lines = [
+        *([f"!!! RED FLAGS: {'; '.join(r['red_flags'])} !!!"] if r.get("red_flags") else []),
+        *(["!!! ASKS FOR MONEY BEFORE A VIEWING: likely scam, don't pay !!!"] if r.get("asks_prepayment") is True else []),
+        *([f"*** GONE ({f.get('status')}) — kept for reference, it may come back ***"] if gone else []),
+        f"{x['qasa_id']} · {f['title']} — {f['rooms']}r/{f['bedrooms'] if f['bedrooms'] is not None else '?'}bd, {f['m2']} m², furnished {f['furnished']}"
+        f" · {f['monthly_total']} SEK/mo ({inc_s})",
+        f"Dates: {dates}",
+        (f"Commute to {CONFIG['work']['name']}: {c.get('minutes_median')}/{c.get('minutes_max')} min, trip every ≤{c.get('gap_max_min')} min,"
+         f" walk ~{c.get('walk_median_min')} min — {c.get('typical_route')}") if c and not c.get("error")
+        else f"Commute: {c.get('error', 'not computed')}",
+        *([f"Trip home, leaving {b.get('window')}: {b.get('minutes_median')}/{b.get('minutes_max')} min, {b.get('changes_needed')} changes, trip every ≤{b.get('gap_max_min')} min,"
+           f" walk ~{b.get('walk_median_min')} min — {b.get('typical_route')}"] if (b := c.get("back")) else []),
+        f"Floor plan: {yn(r.get('floorplan'))} · Dishwasher: {r.get('dishwasher') if r.get('dishwasher') == 'amenity_only' else yn(r.get('dishwasher'))}"
+        f"{' (amenity says yes, unchecked)' if r.get('dishwasher') is None and 'dish_washer' in f['amenities'] else ''}"
+        f" · Balcony: {r.get('balcony', '?')} · Bathroom: {r.get('bathroom', '?')} · Study room: {yn(r.get('study_room'))}"
+        f" · Laundry: {r.get('laundry', '?')} · Storage: {r.get('storage', '?')}",
+        f"Lease: {r.get('lease_outlook', '?')}" + (f" — {r['landlord_reason']}" if r.get('landlord_reason') else ""),
+        f"Verdict: {verdict}",
+        f"+ {'; '.join(e.get('plus') or []) or '—'}",
+        f"− {'; '.join(e.get('minus') or []) or '—'}",
+    ]
+    inv = (r.get("inventory") or {}).get("items") or {}
+    if inv:
+        def short(k, v):
+            d = v["details"][0] if v["details"] else ""
+            return f"{k}" + (f" ({d})" if d else "") + ("?" if v["confidence"] == "low" else "") + f" [{','.join(v['photos'][:3])}]"
+        keep = {k: v for k, v in inv.items() if not k.startswith("other:")}
+        lines.append("Inventory: " + ", ".join(
+            k + ("?" if v["confidence"] == "low" else "") + f"[{','.join(sorted(set(v['photos']))[:3])}]"
+            for k, v in sorted(keep.items())))
+    if e.get("to_check"):
+        lines.append("To check: " + " | ".join(e["to_check"]))
+    h = last_move(x) or {}
+    lines.append(f"Lane: {LANES.get(lane_of(x), {}).get('name', 'not reviewed yet')}"
+                 + (f" — {'the user' if h['by'] == 'us' else 'Claude'}: {h['why']}" if h.get("why") else ""))
+    if (x.get("ours") or {}).get("note"):
+        lines.append(f"Your notes: {x['ours']['note']}")
+    if r.get("notes"):
+        lines.append(f"Notes: {r['notes']}")
+    return "\n".join(lines)
+
+
+def cmd_report(args):
+    db = load()
+    for qid in args or [x["qasa_id"] for x in db]:
+        x = find(db, qid)
+        if x:
+            print(report_block(x) + "\n")
+
+
+def cmd_show(args):
+    db = load()
+    if args:
+        print(json.dumps(find(db, args[0]), ensure_ascii=False, indent=2))
+        return
+    for x in sorted(db, key=lambda x: (not x.get("eval", {}).get("pass"), -(x.get("eval", {}).get("score") or 0))):
+        f, c, e = x.get("facts", {}), x.get("commute") or {}, x.get("eval", {})
+        tag = ("" if e.get("pass") else "✗") + str(e.get("score"))
+        print(f"{x['qasa_id']:>8} {tag:>5} {lane_of(x):<10} "
+              f"{(f.get('title') or '')[:32]:<32} {f.get('rooms')}r {f.get('m2')}m² {f.get('monthly_total')} SEK "
+              f"| {c.get('minutes_max')}min gap≤{c.get('gap_max_min')} | {'; '.join(e.get('hard_fail') or [])}")
+
+
+def main():
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
+        print(__doc__)
+        return
+    cmd, args = sys.argv[1], sys.argv[2:]
+    run = {"ingest": cmd_ingest, "review": cmd_review, "track": cmd_track, "eval": cmd_eval, "show": cmd_show,
+           "brief": cmd_brief, "report": cmd_report, "todo": cmd_todo, "move": cmd_move, "lanes": cmd_lanes,
+           "inventory": cmd_inventory, "room": cmd_room, "note": cmd_note, "draft": cmd_draft, "drafts": cmd_drafts, "whatsapp": cmd_whatsapp, "call": cmd_call, "calls": cmd_calls, "commute": cmd_commute, "waiting": cmd_waiting, "messages": cmd_messages}.get(cmd)
+    if not run:
+        sys.exit(f"unknown command {cmd}")
+    # the ones that only read don't lock; ingest and commute lock by themselves, after the slow part
+    if cmd in ("calls", "drafts", "show", "brief", "report", "todo", "waiting", "lanes", "ingest", "commute"):
+        run(args)
+    else:
+        with locked():
+            run(args)
+
+
+if __name__ == "__main__":
+    main()

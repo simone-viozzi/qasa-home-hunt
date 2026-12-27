@@ -1,0 +1,267 @@
+#!/usr/bin/env python3
+"""Door-to-door SL commute check between an address/coordinate and your work (config.json), both ways.
+
+Sweeps all departures in a morning window on a normal weekday and reports
+frequency (gaps between usable trips), duration and walking. Output is JSON
+so tools/listings can save it.
+The trip home is in "back", with the same fields.
+
+  commute "Sveavägen 50, Stockholm"
+  commute 59.3420,18.0550
+  commute "Sveavägen 50, Stockholm" --from 07:00 --to 08:00
+"""
+import argparse
+import concurrent.futures as cf
+import datetime as dt
+import json
+import re
+import statistics
+import sys
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import settings  # noqa: E402
+
+API = "https://journeyplanner.integration.sl.se/v2"
+TZ = ZoneInfo("Europe/Stockholm")
+CONFIG = settings.load()
+WORK = CONFIG["work"]
+OFFICE = (WORK["lat"], WORK["lon"])
+LOOK_AHEAD = dt.timedelta(minutes=15)
+
+
+def get(path, **params):
+    url = f"{API}/{path}?{urllib.parse.urlencode(params)}"
+    with urllib.request.urlopen(url, timeout=30) as r:
+        data = json.load(r)
+    if data.get("error_message"):
+        raise RuntimeError(data["error_message"])
+    return data
+
+
+def geocode(q):
+    """'lat,lon' or free-text address -> (lat, lon, resolved_name)."""
+    try:
+        lat, lon = (float(x) for x in q.split(","))
+        return lat, lon, q
+    except ValueError:
+        pass
+    locs = get("stop-finder", name_sf=q, any_obj_filter_sf=0, type_sf="any").get("locations", [])
+    if not locs:
+        raise RuntimeError(f"address not found: {q}")
+    best = max(locs, key=lambda l: l.get("matchQuality", 0))
+    lat, lon = best["coord"]
+    return lat, lon, best.get("name", q)
+
+
+def coord_param(lat, lon):
+    return f"{lon}:{lat}:WGS84[dd.ddddd]"
+
+
+def parse_t(s):
+    return dt.datetime.fromisoformat(s.replace("Z", "+00:00")).astimezone(TZ)
+
+
+def default_date():
+    """Next Tue/Wed/Thu, skipping the Christmas/New Year timetable period."""
+    d = dt.date.today() + dt.timedelta(days=1)
+    while True:
+        holiday = (d.month == 12 and d.day >= 20) or (d.month == 1 and d.day <= 7)
+        if d.weekday() in (1, 2, 3) and not holiday:
+            return d
+        d += dt.timedelta(days=1)
+
+
+WALK_CLASSES = (99, 100)  # 99 = walk between changes, 100 = walk to/from the trip ends
+
+
+def is_walk(leg):
+    return leg["transportation"].get("product", {}).get("class") in WALK_CLASSES
+
+
+def summarize_journey(j, home=False):
+    legs = j["legs"]
+    sl_dep = parse_t(legs[0]["origin"]["departureTimePlanned"])
+    dep = sl_dep
+    arr = parse_t(legs[-1]["destination"]["arrivalTimePlanned"])
+    walk_legs = [l for l in legs if is_walk(l)]
+    pt_legs = [l for l in legs if not is_walk(l)]
+    first_walk = legs[0]["duration"] if is_walk(legs[0]) else 0
+    last_walk = legs[-1]["duration"] if is_walk(legs[-1]) else 0
+    rides, off, walked = [], None, 0  # off = when we got off the last ride, walked = seconds on foot since then
+    for l in legs:
+        if is_walk(l):
+            walked += l["duration"]
+            continue
+        on = parse_t(l["origin"]["departureTimePlanned"])
+        rides.append({
+            "min": round(l["duration"] / 60),
+            "stops": max(0, len(l.get("stopSequence") or []) - 1) or None,  # how many until you get off
+            "wait": max(0, round(((on - off).total_seconds() - walked) / 60)) if off else 0,  # standing at the change before it
+        })
+        off, walked = parse_t(l["destination"]["arrivalTimePlanned"]), 0
+    route = []
+    for l in legs:
+        p = l["transportation"].get("product", {})
+        if is_walk(l):
+            route.append(f"walk {round(l['duration'] / 60)}'")
+        else:
+            route.append(f"{p.get('name', '?')} {l['transportation'].get('disassembledName', '')}".strip())
+    # merge consecutive walks for readability
+    merged = []
+    for r in route:
+        if merged and r.startswith("walk") and merged[-1].startswith("walk"):
+            a = int(merged[-1][5:-1]); b = int(r[5:-1])
+            merged[-1] = f"walk {a + b}'"
+        else:
+            merged.append(r)
+    return {
+        "leave": dep.strftime("%H:%M"),
+        "arrive": arr.strftime("%H:%M"),
+        "_dep": dep,
+        "_arr": arr,
+        "minutes": round((arr - dep).total_seconds() / 60),
+        "walk_min": round(sum(l["duration"] for l in walk_legs) / 60),
+        "walk_to_first_stop_min": round(first_walk / 60),
+        "walk_from_last_stop_min": round(last_walk / 60),
+        "changes": max(0, len(pt_legs) - 1),
+        "route": " → ".join(merged),
+        "rides": rides,  # one per bus/train in the route, in order
+        "_sl_dep": sl_dep,
+        "_key": tuple((l["transportation"].get("id"), l["origin"].get("departureTimePlanned")) for l in pt_legs)
+        or (dep.isoformat(),),
+    }
+
+
+MAX_WALK = CONFIG["commute"]["max_walk_minutes"]  # total walking per trip that still counts as usable
+MAX_MINUTES = CONFIG["commute"]["max_minutes"]    # a slower trip isn't usable...
+MAX_DIRECT = CONFIG["commute"]["max_minutes_direct"]  # ...but without changes it may take this long
+MAX_GAP = 22   # a service every 20 min, plus a couple of minutes of timetable wobble
+
+
+def pick_service(lat, lon, date, t_from, t_to, home=False):
+    """Fewest changes that still give a usable service -> (changes_needed, trips).
+
+    SL likes to suggest an extra hop that only saves a short walk, so counting the changes in its
+    default suggestions overstates them. Instead ask for 0, 1 and 2 changes separately and take
+    the first level with a trip at least every MAX_GAP minutes (window edges included) and at most
+    MAX_WALK minutes of walking, none longer than MAX_MINUTES (MAX_DIRECT without changes). If none qualifies: everything SL suggests, changes = the median.
+    """
+    start, end = dt.datetime.combine(date, t_from, TZ), dt.datetime.combine(date, t_to, TZ)
+    with cf.ThreadPoolExecutor(3) as ex:
+        levels = list(ex.map(lambda n: [t for t in sweep(lat, lon, date, t_from, t_to, max_changes=n, home=home) if t["_dep"] <= end], (0, 1, 2)))
+    for n, trips in enumerate(levels):
+        trips = [t for t in trips if t["walk_min"] <= MAX_WALK and t["minutes"] <= (MAX_MINUTES if n else MAX_DIRECT)]
+        marks = [start] + [t["_dep"] for t in trips] + [end]
+        if trips and max((b - a).total_seconds() / 60 for a, b in zip(marks, marks[1:])) <= MAX_GAP:
+            return n, trips, True
+    trips = [t for t in sweep(lat, lon, date, t_from, t_to, home=home) if t["_dep"] <= end]
+    return (round(statistics.median([t["changes"] for t in trips])) if trips else None), trips, False
+
+
+def beats(o, t, first):
+    """Would we take trip o instead of t? Yes if it leaves no earlier and arrives no later (first settles a tie)."""
+    if o["walk_min"] > MAX_WALK >= t["walk_min"]:
+        return False  # we wouldn't walk that far to save a few minutes
+    late = lambda a, b: max(0, (b["_dep"] - a["_dep"]).total_seconds()) + max(0, (a["_arr"] - b["_arr"]).total_seconds())
+    loss, gain = late(o, t), late(t, o)  # seconds we lose with o, seconds we gain
+    return loss == 0 and (gain > 0 or first)
+
+
+def sweep(lat, lon, date, t_from, t_to, max_queries=20, max_changes=None, home=False):
+    """All the trips worth taking, plus those up to LOOK_AHEAD after the window: a slow last trip in the window
+    doesn't count if waiting a few minutes gets you there sooner. The callers drop the ones after the window."""
+    ends = [coord_param(lat, lon), coord_param(*OFFICE)]
+    orig, dest = reversed(ends) if home else ends
+    start = dt.datetime.combine(date, t_from, TZ)
+    end = dt.datetime.combine(date, t_to, TZ) + LOOK_AHEAD
+    cursor = start
+    seen = {}
+    for _ in range(max_queries):
+        data = get(
+            "trips",
+            type_origin="coord", name_origin=orig,
+            type_destination="coord", name_destination=dest,
+            itd_date=cursor.strftime("%Y%m%d"), itd_time=cursor.strftime("%H%M"),
+            itd_trip_date_time_dep_arr="dep", calc_number_of_trips=3,
+            **({} if max_changes is None else {"max_changes": max_changes}),
+        )
+        js = [summarize_journey(j, home) for j in data.get("journeys", [])]
+        if not js:
+            break
+        for j in js:
+            if start <= j["_dep"] <= end:
+                seen.setdefault(j["_key"], j)
+        latest = max(j["_sl_dep"] for j in js)
+        if latest >= end:
+            break
+        cursor = max(cursor + dt.timedelta(minutes=1), latest + dt.timedelta(minutes=1))
+    trips = sorted(seen.values(), key=lambda j: j["_dep"])
+    return [t for i, t in enumerate(trips) if not any(beats(o, t, k < i) for k, o in enumerate(trips) if k != i)]
+
+
+def summary(lat, lon, date, window, home, with_trips):
+    t_from, t_to = (dt.time.fromisoformat(t) for t in window)
+    _, trips, usable = pick_service(lat, lon, date, t_from, t_to, home)
+    gaps = [round((b["_dep"] - x["_dep"]).total_seconds() / 60) for x, b in zip(trips, trips[1:])]
+    mins = [t["minutes"] for t in trips]
+    walks = [t["walk_min"] for t in trips]
+    # changes: what the usual trip needs. One odd trip with a change, filling a gap between direct ones, doesn't count
+    changes = statistics.median_low([t["changes"] for t in trips]) if trips else None
+    # typical: with that many changes, the most common chain of lines (its walks can differ by a minute or two), the quicker one if two are as common
+    chains = {}
+    for t in (t for t in trips if t["changes"] == changes):
+        chains.setdefault(re.sub(r"walk \d+'", "walk", t["route"]), []).append(t)
+    same = max(chains.values(), key=lambda ts: (len(ts), -statistics.median([t["minutes"] for t in ts])), default=[])
+    same = sorted(same, key=lambda t: t["minutes"])
+    middle = same[(len(same) - 1) // 2] if same else None
+    rides = [{**r, "wait": max(t["rides"][i]["wait"] for t in same)}  # wait: the longest on any trip with this route
+             for i, r in enumerate(middle["rides"])] if same else []
+    out = {
+        "window": "-".join(window),
+        "trips_in_window": len(trips),
+        "gap_median_min": round(statistics.median(gaps)) if gaps else None,
+        "gap_max_min": max(gaps) if gaps else None,
+        "minutes_median": round(statistics.median(mins)) if mins else None,
+        "minutes_max": max(mins) if mins else None,
+        "walk_median_min": round(statistics.median(walks)) if walks else None,
+        "walk_max_min": max(walks) if walks else None,
+        "changes_needed": changes,
+        "changes_max": max(t["changes"] for t in trips) if trips else None,
+        "usable_service": usable,  # a trip every <=20 min with <=20 min walking
+        "typical_route": middle["route"] if same else None,
+        "typical_rides": rides,
+    }
+    if with_trips:
+        out["trips"] = [{k: v for k, v in t.items() if not k.startswith("_")} for t in trips]
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("where", help="'lat,lon' or an address, e.g. 'Sveavägen 50, Stockholm'")
+    ap.add_argument("--date", help="YYYY-MM-DD (default: next normal Tue-Thu)")
+    ap.add_argument("--from", dest="t_from", default=WORK["leave_home"][0], help="earliest you leave home (default %(default)s)")
+    ap.add_argument("--to", dest="t_to", default=WORK["leave_home"][1], help="latest you leave home (default %(default)s)")
+    ap.add_argument("--back-from", default=WORK["leave_work"][0], help="earliest you leave work (default %(default)s)")
+    ap.add_argument("--back-to", default=WORK["leave_work"][1], help="latest you leave work (default %(default)s)")
+    ap.add_argument("--trips", action="store_true", help="include every trip in the output")
+    a = ap.parse_args()
+
+    date = dt.date.fromisoformat(a.date) if a.date else default_date()
+    lat, lon, name = geocode(a.where)
+    with cf.ThreadPoolExecutor(2) as ex:
+        there = ex.submit(summary, lat, lon, date, (a.t_from, a.t_to), False, a.trips)
+        back = ex.submit(summary, lat, lon, date, (a.back_from, a.back_to), True, a.trips)
+        there, back = there.result(), back.result()
+    out = {"query": a.where, "resolved": name, "coord": [lat, lon], "to": WORK["name"], "date": date.isoformat(), **there, "back": back}
+    json.dump(out, sys.stdout, ensure_ascii=False, indent=2)
+    print()
+
+
+if __name__ == "__main__":
+    main()

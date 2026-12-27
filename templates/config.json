@@ -1,0 +1,44 @@
+{
+  "people": 1,
+  "work": {
+    "name": "Stockholm Central Station",
+    "lat": 59.3303,
+    "lon": 18.0586,
+    "leave_home": ["07:00", "08:00"],
+    "leave_work": ["17:00", "18:00"]
+  },
+  "commute": {
+    "good_minutes": 40,
+    "max_minutes": 60,
+    "max_minutes_direct": 75,
+    "points_per_change": 3,
+    "max_walk_minutes": 20
+  },
+  "home": {
+    "target_rent": 15000,
+    "good_m2": 50,
+    "want_work_room": true
+  },
+  "dates": {
+    "move_in_from": null,
+    "move_in_to": null,
+    "min_lease_months": 6,
+    "good_lease_months": 12
+  },
+  "musts": {
+    "commute": true,
+    "furnished": true,
+    "dishwasher": false,
+    "laundry": true,
+    "registration": true
+  },
+  "search": {
+    "max_rent": 20000,
+    "min_m2": 35,
+    "min_rooms": 1,
+    "regions": {
+      "stockholm": "Stockholms län",
+      "uppsala": "Uppsala län"
+    }
+  }
+}

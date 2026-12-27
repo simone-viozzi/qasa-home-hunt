@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# The web page for looking through the homes: homes start | stop | restart | status | open
+# `homes ensure` is for the nix shell (flake.nix): starts it if it isn't running, says nothing and never waits.
+cd "${BASH_SOURCE[0]%/*}/.." || exit 1
+port=${HOMES_PORT:-8420}
+url=http://127.0.0.1:$port/
+lock=data/.web.lock off=data/.web.stopped log=data/web.log
+
+running() { # starts no programs: the nix shell runs this every time
+  local args
+  pid=
+  { read -r pid _ <$lock; } 2>/dev/null
+  [[ $pid ]] || return 1
+  { mapfile -d '' args <"/proc/$pid/cmdline"; } 2>/dev/null
+  [[ ${args[*]} == *web/server.py* ]]
+}
+
+launch() {
+  if [[ -f $log && $(wc -c <$log) -gt 1000000 ]]; then mv $log $log.old; fi
+  ( # its own session, and none of our open files, so whoever called us isn't kept waiting
+    for fd in /proc/self/fd/*; do
+      fd=${fd##*/}
+      ((fd > 2)) && eval "exec $fd>&-" 2>/dev/null
+    done
+    HOMES_PORT=$port exec setsid -f python3 web/server.py </dev/null >>$log 2>&1
+  )
+}
+
+case ${1:-status} in
+  ensure)
+    running || [[ -e $off ]] || launch
+    ;;
+  start)
+    rm -f $off
+    if ! running; then
+      launch
+      for _ in {1..50}; do running && break; sleep 0.1; done
+    fi
+    if running; then echo "running: $url"; else echo "didn't start:"; tail -5 $log; exit 1; fi
+    ;;
+  stop)
+    touch $off
+    if running; then
+      kill "$pid"
+      while [[ -d /proc/$pid ]]; do sleep 0.05; done
+    fi
+    echo "stopped, and it stays off until: homes start"
+    ;;
+  restart) tools/homes stop >/dev/null && tools/homes start ;;
+  status)
+    if running; then echo "running: $url (process $pid, log in $log)"
+    elif [[ -e $off ]]; then echo "stopped with 'homes stop'; start it with: homes start"
+    else echo "not running; start it with: homes start"; [[ -f $log ]] && tail -3 $log; exit 1; fi
+    ;;
+  open) tools/homes start && xdg-open "$url" ;;
+  *) echo "homes start | stop | restart | status | open"; exit 1 ;;
+esac
